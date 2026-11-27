@@ -492,6 +492,27 @@ const u8* ShelfMenu::render_top(const u32* game, int& w, int& h) {
   return nib_top_paused(m_, game_rgba_.data(), 256, 192, net_ ? "Menu" : "Paused", name.c_str(), &w, &h);
 }
 
+const u8* ShelfMenu::render_saving(const u32* game, bool resume, int& w, int& h) {
+  const u8* pic = nullptr;
+  int gw = 0, gh = 0;
+  if (game) {
+    game_rgba_.resize(static_cast<size_t>(256) * 192 * 4);
+    for (size_t i = 0; i < static_cast<size_t>(256) * 192; ++i) {
+      const u32 c = game[i];
+      game_rgba_[i * 4 + 0] = static_cast<u8>(c >> 16);
+      game_rgba_[i * 4 + 1] = static_cast<u8>(c >> 8);
+      game_rgba_[i * 4 + 2] = static_cast<u8>(c);
+      game_rgba_[i * 4 + 3] = 255;
+    }
+    pic = game_rgba_.data();
+    gw = 256;
+    gh = 192;
+  }
+  const std::string name = shelf_ ? shelf_->game_title() : std::string();
+  const char* status = resume ? "Saving your place\xe2\x80\xa6" : "Saving\xe2\x80\xa6";
+  return nib_top_saving(m_, pic, gw, gh, name.c_str(), status, &w, &h);
+}
+
 PauseMenu::Result ShelfMenu::update(u32 presses, u32 held, u32 ms) {
   // The Connections page shows how its work is going: drawn again 4 times a second.
   if (tab_ == Connections && conn_) { conn_ms_ += ms; if (conn_ms_ >= 250) { conn_ms_ = 0; dirty_ = true; } }

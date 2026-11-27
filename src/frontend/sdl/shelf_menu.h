@@ -81,6 +81,10 @@ public:
   // 0xAARRGGBB words, 256x192) dimmed under Paused and the game's name, or
   // the highlighted save state's picture with when it was saved.
   const u8* render_top(const u32* game, int& w, int& h);
+  // The top screen while exiting and writing the resume state / battery save:
+  // `game` (nullable) behind a deep 82% dark scrim, with the game's name in
+  // white and "Saving your place…" (or "Saving…") in gold.
+  const u8* render_saving(const u32* game, bool resume, int& w, int& h);
 
 private:
   enum Tab : int { Play, States, Game, Console, System, Connections, kTabs };

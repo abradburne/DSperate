@@ -4954,6 +4954,23 @@ sdl_ready:
 
   apply_cheat_changes();
   mark("leaving");
+#if DSPERATE_NIBKIT_MENU
+  if (menu.panel_ui() && display.picture_capable()) {
+    const bool will_autosave = autosave && !save_readonly && !log.writing() && !net_live;
+    if (will_autosave && autosave_png && !fb_current) {
+      ds::sdl::Display::Target none[2] = {};
+      set_scale_targets(none, false);
+      nds.run_frame();
+#if DSPERATE_CHEEVOS
+      cheevos.frame(nds);
+#endif
+      fb_current = true;
+    }
+    int w = 0, h = 0;
+    const u8* top = shelf_menu.render_saving(fb_current ? nds.gpu.framebuffer(0) : nullptr, will_autosave, w, h);
+    if (top) display.draw_picture(top, w, h);
+  }
+#endif
   autosave_now();
   flush_save();
   mark("saved");
