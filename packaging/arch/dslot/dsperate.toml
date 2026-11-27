@@ -31,8 +31,8 @@ to = "~/.config/dsperate/dsperate.ini"
 key = "hires3d"
 label = "3D resolution"
 systems = ["NDS"]
-values = [1, 2, 3, 4]
-labels = ["1x (256x192)", "2x (512x384)", "3x (768x576)", "4x (1024x768, slow)"]
+values = [1, 2]
+labels = ["1x (256x192)", "2x (512x384)"]
 default = 1
 args = ["--hires3d", "{value}"]
 
