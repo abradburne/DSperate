@@ -42,22 +42,14 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 )";
-// A 1x screen: 0xAARRGGBB words, nearest.
-const char* kFbFS = R"(#version 310 es
-precision highp float; precision highp usampler2D;
-in vec2 v_uv;
-uniform highp usampler2D u_fb;
-out vec4 o_col;
-void main() {
-  uint c = texelFetch(u_fb, ivec2(min(v_uv * vec2(256.0, 192.0), vec2(255.0, 191.0))), 0).r;
-  o_col = vec4(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u), 255.0) / 255.0;
-}
-)";
+// Both 1x (RGBA8 with R<->B swizzle) and hi-res screens sample directly via
+// hardware normalized texture filtering, avoiding per-pixel integer bit unpack
+// across 1024x768 panel pixels on Mali-G52.
 const char* kTexFS = R"(#version 310 es
-precision highp float;
-in vec2 v_uv;
-uniform highp sampler2D u_tex;
-out vec4 o_col;
+precision mediump float;
+in highp vec2 v_uv;
+uniform mediump sampler2D u_tex;
+out mediump vec4 o_col;
 void main() { o_col = vec4(texture(u_tex, v_uv).rgb, 1.0); }
 )";
 // The LCD shaders (frontend/video/lcd_shader.h, after GBA DS): the screen
@@ -69,34 +61,19 @@ void main() { o_col = vec4(texture(u_tex, v_uv).rgb, 1.0); }
 // u_ms lands on each mask texel's centre (nearest). On the Mali-G52 an
 // integer-texture fetch with a modulo per pixel (the first version) cost
 // ~3.8 ms a frame at 4x on both screens; this is a plain RGBA8 read.
-const char* kLcdCommon = R"(
+const char* kTexLcdFS = R"(#version 310 es
+precision mediump float;
+in highp vec2 v_uv;
+uniform mediump sampler2D u_tex;
 uniform mediump sampler2D u_mask;
 uniform highp vec2 u_ms;
-uniform float u_gain;
-vec3 unpack8(uint c) { return vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)); }
-// The colour in mediump (the Mali's 16-bit floats, twice the rate; 8-bit
-// colours need no more), the mask's coordinate in highp (whole pixels to 1024).
-vec4 lcd(vec3 c) {   // c: 0..255
+uniform mediump float u_gain;
+out mediump vec4 o_col;
+void main() {
+  vec3 c = texture(u_tex, v_uv).rgb * 255.0;
   c *= min(u_gain, 255.0 / max(max(c.r, max(c.g, c.b)), 1.0));
-  return vec4(c * (1.0 / 255.0) * texture(u_mask, v_uv * u_ms).rgb, 1.0);
+  o_col = vec4(c * (1.0 / 255.0) * texture(u_mask, v_uv * u_ms).rgb, 1.0);
 }
-)";
-const std::string kFbLcdFS = std::string(R"(#version 310 es
-precision mediump float; precision highp int; precision highp usampler2D; precision mediump sampler2D;
-in highp vec2 v_uv;
-uniform highp usampler2D u_fb;
-out vec4 o_col;
-)") + kLcdCommon + R"(
-void main() { o_col = lcd(unpack8(texelFetch(u_fb, ivec2(min(v_uv * vec2(256.0, 192.0), vec2(255.0, 191.0))), 0).r)); }
-)";
-// The same over the hi-res screen (GlHires' texture, nearest here).
-const std::string kTexLcdFS = std::string(R"(#version 310 es
-precision mediump float; precision highp int; precision highp usampler2D; precision mediump sampler2D;
-in highp vec2 v_uv;
-uniform highp sampler2D u_tex;
-out vec4 o_col;
-)") + kLcdCommon + R"(
-void main() { o_col = lcd(texture(u_tex, v_uv).rgb * 255.0); }
 )";
 // The overlay keeps its alpha, for blending over the screens.
 const char* kOverlayFS = R"(#version 310 es
@@ -160,7 +137,7 @@ struct GlPresent::Impl {
   SDL_Window* win = nullptr;
   SDL_GLContext ctx = nullptr;
   bool linear = false;
-  GLuint p_fb = 0, p_tex = 0, vao = 0, fbtex[2][3] = {};
+  GLuint p_tex = 0, vao = 0, fbtex[2][3] = {};
   GLuint pic_tex = 0; int pic_w = 0, pic_h = 0;   // draw_picture's, made on first use
   // set_overlay's: what the frame loop handed over (under ov_mu, since a
   // present may run on the present thread while the loop goes on), and the
@@ -171,11 +148,10 @@ struct GlPresent::Impl {
     GLuint tex = 0; int tw = 0, th = 0, tx = 0, ty = 0; bool on = false;      // the present thread's
   } ov[kOverlays];
   GLuint p_ov = 0;
-  // The LCD shaders' programs (0: not built, the views go plain), their
-  // uniforms, and each view's mask, made when the view's size, the look or
-  // its strength changes (a layout change, a reopen).
-  GLuint p_fb_lcd = 0, p_tex_lcd = 0;
-  GLint fb_lcd_m = -1, fb_lcd_gain = -1, tex_lcd_m = -1, tex_lcd_gain = -1;
+  // The LCD shader program (0: not built, the views go plain), its uniforms,
+  // and each view's mask, made when the view's size, the look or its strength changes.
+  GLuint p_tex_lcd = 0;
+  GLint tex_lcd_m = -1, tex_lcd_gain = -1;
   struct LcdMaskTex { GLuint tex = 0; int w = 0, h = 0, mw = 0, mh = 0; frontend::LcdShader s = frontend::LcdShader::Off; double strength = -1; };
   LcdMaskTex lcd_mask[2];
   int fb_k[2] = {0, 0};
@@ -195,7 +171,7 @@ namespace {
 // scale builds one cell (4 x 4 words at the DS+'s 4x); any other, the
 // view's every pixel once, 16 samples each, a few tens of ms.
 const GlPresent::Impl::LcdMaskTex* lcd_mask(GlPresent::Impl& d, int i, int w, int h, frontend::LcdShader s, double strength) {
-  if (d.linear || !d.p_fb_lcd || !frontend::lcd_shader_drawn(s, strength)) return nullptr;
+  if (d.linear || !d.p_tex_lcd || !frontend::lcd_shader_drawn(s, strength)) return nullptr;
   GlPresent::Impl::LcdMaskTex& m = d.lcd_mask[i];
   if (m.tex && m.w == w && m.h == h && m.s == s && m.strength == strength) return &m;
   frontend::LcdMask mask;
@@ -239,17 +215,11 @@ bool GlPresent::open(SDL_Window* win, bool vsync, bool linear) {
   ++g_contexts;
   SDL_GL_MakeCurrent(win, d.ctx);
   SDL_GL_SetSwapInterval(vsync ? 1 : 0);
-  d.p_fb = prog(kFbFS); d.p_tex = prog(kTexFS); d.p_ov = prog(kOverlayFS);
-  glUseProgram(d.p_fb); glUniform1i(glGetUniformLocation(d.p_fb, "u_fb"), 0);
+  d.p_tex = prog(kTexFS); d.p_ov = prog(kOverlayFS);
   glUseProgram(d.p_tex); glUniform1i(glGetUniformLocation(d.p_tex, "u_tex"), 0);
   if (d.p_ov) { glUseProgram(d.p_ov); glUniform1i(glGetUniformLocation(d.p_ov, "u_tex"), 0); }
-  // The LCD shaders: without them (a driver that won't build them) the views are drawn plain.
-  d.p_fb_lcd = prog(kFbLcdFS.c_str()); d.p_tex_lcd = prog(kTexLcdFS.c_str());
-  if (d.p_fb_lcd) {
-    glUseProgram(d.p_fb_lcd);
-    glUniform1i(glGetUniformLocation(d.p_fb_lcd, "u_fb"), 0); glUniform1i(glGetUniformLocation(d.p_fb_lcd, "u_mask"), 1);
-    d.fb_lcd_m = glGetUniformLocation(d.p_fb_lcd, "u_ms"); d.fb_lcd_gain = glGetUniformLocation(d.p_fb_lcd, "u_gain");
-  }
+  // The LCD shader: without it (a driver that won't build it) the views are drawn plain.
+  d.p_tex_lcd = prog(kTexLcdFS);
   if (d.p_tex_lcd) {
     glUseProgram(d.p_tex_lcd);
     glUniform1i(glGetUniformLocation(d.p_tex_lcd, "u_tex"), 0); glUniform1i(glGetUniformLocation(d.p_tex_lcd, "u_mask"), 1);
@@ -258,8 +228,13 @@ bool GlPresent::open(SDL_Window* win, bool vsync, bool linear) {
   glGenVertexArrays(1, &d.vao);
   for (auto& ring : d.fbtex) for (GLuint& t : ring) {
     glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 256, 192);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 192);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // 0xAARRGGBB on little-endian is [B, G, R, A] in memory: swizzle in hardware.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
   }
   std::fprintf(stderr, "video: GLES present, %s | %s, vsync %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION), vsync ? "on" : "off");
   const bool ok = glGetError() == GL_NO_ERROR;
@@ -274,11 +249,10 @@ void GlPresent::close() {
   pt.wait(pt.post([&] { if (d.ctx) SDL_GL_MakeCurrent(d.win, nullptr); }));   // released there, taken here to tear down
   if (d.ctx) {
     SDL_GL_MakeCurrent(d.win, d.ctx);
-    glDeleteTextures(6, &d.fbtex[0][0]); if (d.pic_tex) glDeleteTextures(1, &d.pic_tex); glDeleteVertexArrays(1, &d.vao); glDeleteProgram(d.p_fb); glDeleteProgram(d.p_tex);
+    glDeleteTextures(6, &d.fbtex[0][0]); if (d.pic_tex) glDeleteTextures(1, &d.pic_tex); glDeleteVertexArrays(1, &d.vao); glDeleteProgram(d.p_tex);
     for (Impl::Overlay& o : d.ov) if (o.tex) glDeleteTextures(1, &o.tex);
     if (d.p_ov) glDeleteProgram(d.p_ov);
     for (Impl::LcdMaskTex& m : d.lcd_mask) if (m.tex) glDeleteTextures(1, &m.tex);
-    if (d.p_fb_lcd) glDeleteProgram(d.p_fb_lcd);
     if (d.p_tex_lcd) glDeleteProgram(d.p_tex_lcd);
     if (--g_contexts == 0) g_first = nullptr;
     SDL_GL_DeleteContext(d.ctx);
@@ -348,27 +322,28 @@ void GlPresent::draw_now(const frontend::View* views, int nviews, const u32* con
     // The LCD shader over a view at least the screen's size (smaller, a PiP
     // inset or a dominant layout's second screen, has no room for its cells).
     const Impl::LcdMaskTex* mask = i < 2 && v.rect.w >= 256 && v.rect.h >= 192 ? lcd_mask(d, i, v.rect.w, v.rect.h, lcd_, lcd_strength_) : nullptr;
-    const GLuint lp = mask ? (hires ? d.p_tex_lcd : d.p_fb_lcd) : 0;
+    const GLuint lp = mask ? d.p_tex_lcd : 0;
     if (lp) {
       lcd_any = true;
       glUseProgram(lp);
-      glUniform2f(hires ? d.tex_lcd_m : d.fb_lcd_m, static_cast<float>(v.rect.w) / static_cast<float>(mask->mw), static_cast<float>(v.rect.h) / static_cast<float>(mask->mh));
-      glUniform1f(hires ? d.tex_lcd_gain : d.fb_lcd_gain, static_cast<float>(frontend::lcd_shader_gain(lcd_)) / 100.0f);
+      glUniform2f(d.tex_lcd_m, static_cast<float>(v.rect.w) / static_cast<float>(mask->mw), static_cast<float>(v.rect.h) / static_cast<float>(mask->mh));
+      glUniform1f(d.tex_lcd_gain, static_cast<float>(frontend::lcd_shader_gain(lcd_)) / 100.0f);
       glActiveTexture(GL_TEXTURE1);
       glBindTexture(GL_TEXTURE_2D, mask->tex);
       glActiveTexture(GL_TEXTURE0);
+    } else {
+      glUseProgram(d.p_tex);
     }
     if (hires) {
-      if (!lp) glUseProgram(d.p_tex);
       glBindTexture(GL_TEXTURE_2D, hires_tex_);
       const GLint flt = d.linear ? GL_LINEAR : GL_NEAREST;
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
     } else {
-      if (!lp) glUseProgram(d.p_fb);
       // A ring per screen: rewriting the texture the GPU still reads made Panfrost shadow it.
       const GLuint t = d.fbtex[v.screen][d.fb_k[v.screen]]; d.fb_k[v.screen] = (d.fb_k[v.screen] + 1) % 3;
       glBindTexture(GL_TEXTURE_2D, t);
-      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RED_INTEGER, GL_UNSIGNED_INT, fb[v.screen]);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, fb[v.screen]);
     }
     glDrawArrays(GL_TRIANGLES, 0, 3);
   }

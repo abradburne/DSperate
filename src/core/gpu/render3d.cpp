@@ -3277,7 +3277,7 @@ void Renderer3D::gpu_spans_finish(u32 rows) {
 // texture the cache cannot give, a full arena (`arena_full` set: start a new
 // one), or the rear-plane bitmap.
 bool Renderer3D::build_gpu_list(const Gpu3D& gx, const Polygon* const* polys, u32 npoly, gpu::vk::GpuPoly* gp, gpu::vk::GpuVert* gv,
-                                u32* tex, u32 texcap, std::unordered_map<u32, GpuResident>& res_map, u32& arena_top,
+                                u32* tex, u32 texcap, std::vector<GpuResident>& res_map, u32& arena_top,
                                 gpu::vk::GpuPost* ps, u32* spans, gpu::vk::GpuFrame& f, u32& np_out, u32& nv_out, u32& nrows_out, bool& arena_full) {
   using namespace ds::gpu::vk;
   arena_full = false;
@@ -3325,6 +3325,7 @@ bool Renderer3D::build_gpu_list(const Gpu3D& gx, const Polygon* const* polys, u3
         Shade sh; texture_fields(sh, p);
         const TextureCache::Ref r = texcache_.lookup_ref(*vm_, sh.fmt, sh.base, static_cast<u32>(sh.width), static_cast<u32>(sh.height), sh.texpal, sh.alpha0);
         if (!r.texels) return false;
+        if (r.id >= res_map.size()) res_map.resize(static_cast<size_t>(r.id) + 1);
         GpuResident& res = res_map[r.id];
         if (res.words != r.words || res.version != r.version) {
           if (arena_top + r.words > texcap) { arena_full = true; return false; }

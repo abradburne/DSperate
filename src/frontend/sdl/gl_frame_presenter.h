@@ -112,7 +112,6 @@ private:
   bool verbose_ = false;
   Snapshot snap_;
   Capture caps_[3];
-  std::vector<gpu::Engine2D::HiresLine> lines_;   // the job's copy of the frame's lines
   int cap_next_ = 0;
   u64 job_ = 0;               // the last job posted
   u64 late_ = 0, between_ = 0;

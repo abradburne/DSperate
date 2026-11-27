@@ -312,6 +312,57 @@ std::vector<Scene> scenes() {
                  g.swap();
                },
                sdl::GlHires::kCaptured});
+  // Shadow own-id rejection: shadow id 5 must darken the floor (id 1) but NOT
+  // the box of its own id 5 (tests the stencil-based shadow_prep path).
+  s.push_back({"shadow_own_id", [base](NDS& nds) { base(nds, 0x0009); },
+               [](Geo& g) {
+                 g.identity(); g.viewport();
+                 g.notex(); g.attr(31, 1); g.color(kGrey); g.quad(0, 0, 256, 192, 0x400);
+                 g.attr(31, 5); g.color(kGreen); g.quad(120, 30, 230, 160, 0x300);   // own id 5: must not be shadowed
+                 g.attr(20, 0, 3); g.color(0); g.quad(40, 40, 210, 150, 0x600);      // mask behind both
+                 g.attr(20, 5, 3); g.color(0); g.quad(40, 40, 210, 150, 0x080);      // shadow id 5
+                 g.swap();
+               }, sdl::GlHires::kShown, 1});
+  // Master brightness without colour effects: exercises pass 1's direct
+  // master-brightness handling without falling back to pass 2.
+  s.push_back({"master_bright_fast",
+               [base](NDS& nds) {
+                 base(nds, 0x0001);
+                 w16(nds, MASTER_BRIGHT, static_cast<u16>((2u << 14) | 7u));   // darken by 7/16
+               },
+               [](Geo& g) {
+                 g.identity(); g.viewport();
+                 g.notex(); g.attr(31, 1); g.color(kRed); g.quad(20, 20, 220, 170, 0x300);
+                 g.swap();
+               }});
+  // Edge marking only (NSMB path) and fog only on W-buffer (Golden Sun path).
+  s.push_back({"edge_only",
+               [base](NDS& nds) {
+                 base(nds, 0x0021);   // texture + edge marking, no fog
+                 for (u32 i = 0; i < 8; ++i) w16(nds, EDGE_COLOR + i * 2, rgb15(31 - i * 3, i * 4, 16));
+               },
+               [](Geo& g) {
+                 g.identity(); g.viewport();
+                 g.notex(); g.attr(31, 8); g.color(kGrey); g.quad(0, 0, 256, 192, 0x0E00);
+                 g.attr(31, 16); g.color(kRed); g.quad(30, 30, 180, 150, 0x0400);
+                 g.swap();
+               }});
+  s.push_back({"fog_only_wbuf",
+               [base](NDS& nds) {
+                 base(nds, 0x0089 | (4u << 8));   // texture + blend + fog, no edge marking
+                 w32(nds, FOG_COLOR, 0x001F0000u | rgb15(24, 16, 8));
+                 w16(nds, FOG_OFFSET, 0x0000);
+                 for (u32 i = 0; i < 32; ++i) w8(nds, FOG_TABLE + i, static_cast<u8>(i * 4));
+               },
+               [](Geo& g) {
+                 g.identity(); g.perspective(); g.viewport();
+                 g.notex(); g.attr(31, 8, 0, true); g.color(kGrey);
+                 g.cmd(0x40, 1);
+                 g.vtx3(-0.8, -0.4, -0.6); g.vtx3(0.8, -0.4, -0.6);
+                 g.vtx3(1.5, -0.4, -2.5); g.vtx3(-1.5, -0.4, -2.5);
+                 g.cmd(0x41, 0);
+                 g.swap(true);
+               }, sdl::GlHires::kShown, 1, 2});
   return s;
 }
 

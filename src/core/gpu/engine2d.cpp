@@ -202,16 +202,17 @@ void Engine2D::render_line(u32 line) {
     // can reach a line the 1x one does not (a model moving up or down).
     h.valid = !num_ && (cur_.dispcnt & 8) && (cur_.layer_enable & 1);
     const u16 mb0 = master_bright();
-    const bool bright0 = ((mb0 >> 14) == 1 || (mb0 >> 14) == 2) && (mb0 & 0x1F);
     // What the 3D layer covers, and where it would be on top if drawn there:
     // the line selected without BG0, and BG0's priority against the winner
     // (BG0 beats the other BGs at its priority, an OBJ beats BG0 at its own;
     // the window must let BG0 through).
     bool w3[256];
+    const bool bg0_always_wins = ((cur_.bgcnt[0] & 3) == 0) && !(obj_prio_mask_ & 1) && !(cur_.dispcnt & 0xE000);
     // Whether BG0 would be on top over each kind of winner: a table by the
     // winner's layer (BG0's priority against it; BG0 wins a BG tie, an OBJ
     // wins its own), the window letting BG0 through. Branch-free per pixel.
     auto bg0_wins = [&] {
+      if (bg0_always_wins) { std::memset(w3, 1, sizeof w3); return; }
       const u32 p0 = cur_.bgcnt[0] & 3;
       u8 tbl[T_COUNT], objt[4];
       for (u32 t = 0; t < T_COUNT; ++t) tbl[t] = 1;
@@ -232,20 +233,27 @@ void Engine2D::render_line(u32 line) {
       bg_[0].any = any0;
       bg0_wins();
     };
-    if (h.valid && !bright0 && !effect_possible()) {
-      // No colour effect on the line: the cheap select, as at 1x; wherever
-      // the 3D would be on top, a hi-res sample is the pixel as it is.
+    if (h.valid && !effect_possible()) {
+      // No colour effect on the line (master brightness is applied by pass 1
+      // directly): the cheap select, as at 1x; wherever the 3D would be on top,
+      // a hi-res sample is the pixel as it is.
       under_pass();
-      for (u32 x = 0; x < 256; ++x) h.cls[x] = w3[x] ? 1 : 0;
+      if (bg0_always_wins) std::memset(h.cls, 1, 256);
+      else for (u32 x = 0; x < 256; ++x) h.cls[x] = w3[x] ? 1 : 0;
       {
-        // The line is the under pass's with BG0 laid over where it wins (w3
-        // holds the select's own window and priority rules): no second select.
+        // Reuse h.under directly instead of running resolve16 a second time.
         DS_PROF(SELECT);
-        if (bg_[0].any) {
+        if (!bg_[0].any) {
+          std::memcpy(out_.data(), h.under, sizeof out_);
+        } else {
           const u16* v0 = bg_[0].v();
-          for (u32 x = 0; x < 256; ++x) if (w3[x] && (v0[x] & LV_OPAQUE)) { top16_[x] = v0[x]; top_tid_[x] = 0; }
+          const Pixel* t0 = tables_[T_BG0];
+          if (bg0_always_wins) {
+            for (u32 x = 0; x < 256; ++x) out_[x] = (v0[x] & LV_OPAQUE) ? (t0[v0[x] & 0x7FFF] | 0xFF000000) : h.under[x];
+          } else {
+            for (u32 x = 0; x < 256; ++x) out_[x] = (w3[x] && (v0[x] & LV_OPAQUE)) ? (t0[v0[x] & 0x7FFF] | 0xFF000000) : h.under[x];
+          }
         }
-        kern::active::resolve16(top16_.data(), top_tid_.data(), tables_, out_.data());
       }
       h.full = false;
       h.bldcnt = cur_.bldcnt; h.eva = cur_.eva; h.evb = cur_.evb; h.evy = cur_.evy; h.mbright = mb0;
@@ -262,17 +270,19 @@ void Engine2D::render_line(u32 line) {
         bg0_wins();   // where BG0 is the top, its window let it through: w3 holds
         for (u32 x = 0; x < 256; ++x) h.under[x] = top_tid_[x] == T_BG0 ? second_[x] : top_[x];
       }
-      // A pixel the 3D layer is neither the top nor the second target of is
-      // exact at 1x; one it is the top of, with no effect that could reach it,
-      // is the hi-res sample itself; the rest need the planes.
+      // A pixel the 3D layer is neither the top nor an active second target of
+      // is exact at 1x; one it is the top of, with no effect that could reach
+      // it, is the hi-res sample itself (pass 1 handles master brightness too).
       const u32 effect = (cur_.bldcnt >> 6) & 3;
       const u16 mb = master_bright();
-      bool full = (mb >> 14) == 1 || (mb >> 14) == 2 ? (mb & 0x1F) != 0 : false;   // master brightness touches every pixel
+      const bool bg0_is_t2 = (cur_.bldcnt & (L_BG0 << 8)) != 0;
+      bool full = false;
       for (u32 x = 0; x < 256; ++x) {
         const bool t3 = top_kind_[x] == K_3D;
         u8 c = 0;
         if (t3) c = ((cur_.bldcnt & (static_cast<u32>(second_id_[x]) << 8)) || ((cur_.bldcnt & L_BG0) && (win_[x] & 0x20) && effect)) ? 2 : 1;
-        else if (second_id_[x] == L_BG0) c = 2;
+        else if (bg0_is_t2 && second_id_[x] == L_BG0 &&
+                 (top_kind_[x] == K_OBJ_SEMI || top_kind_[x] == K_OBJ_BITMAP || (effect == 1 && (cur_.bldcnt & top_id_[x]) && (win_[x] & 0x20)))) c = 2;
         else if (w3[x]) c = 1;   // not covered at 1x, but would be on top where the hi-res raster covers it
         h.cls[x] = c;
         full |= c == 2;

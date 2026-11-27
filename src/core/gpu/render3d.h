@@ -499,17 +499,17 @@ private:
   u64 gpu_gen_ = 0;          // GPU submits posted (the last frame's is gpu_gen_)
   struct GpuResident { u32 off = 0, words = 0, version = 0; };
   bool build_gpu_list(const Gpu3D& gx, const Polygon* const* polys, u32 npoly, gpu::vk::GpuPoly* gp, gpu::vk::GpuVert* gv,
-                      u32* tex, u32 texcap, std::unordered_map<u32, GpuResident>& res_map, u32& arena_top,
+                      u32* tex, u32 texcap, std::vector<GpuResident>& res_map, u32& arena_top,
                       gpu::vk::GpuPost* ps, u32* spans, gpu::vk::GpuFrame& f, u32& np_out, u32& nv_out, u32& nrows_out, bool& arena_full);
   void build_display_list(const Gpu3D& gx, const Polygon* const* polys, u32 npoly, u32 slot);
   static constexpr u32 kDlArenaWords = 2u << 20;   // 8 MB, as the GPU raster's
   bool dl_on_ = false;
   DisplayList dl_[2];
   std::vector<u32> dl_arena_;
-  std::unordered_map<u32, GpuResident> dl_resident_;
+  std::vector<GpuResident> dl_resident_;
   u32 dl_arena_top_ = 0;
   u64 dl_epoch_ = 0;
-  std::unordered_map<u32, GpuResident> gpu_resident_;   // decoded texture (cache id) -> arena offset
+  std::vector<GpuResident> gpu_resident_;   // decoded texture (cache id) -> arena offset
   u32 gpu_arena_top_ = 0;
   std::vector<u32> gpu_scratch_;   // a decoded texture while its alpha-edge flags are marked (gpu_submit)
   bool gpu_submit(const Gpu3D& gx, const Polygon* const* polys, u32 npoly);   // false: draw on the CPU instead

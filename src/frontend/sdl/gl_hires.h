@@ -6,21 +6,19 @@
 // frame's polygon list (gpu::Renderer3D::DisplayList) is drawn again here
 // through OpenGL ES 3.1 at S x and composited with engine A's 2D planes
 // (Engine2D::HiresLine) into an S x picture of that screen, all on the GPU:
-// nothing is read back. One render, in passes (docs/rk3568-port.md has the
-// picture):
+// nothing is read back. One render, in two GPU passes:
 //
-//   draw3d     arena upload   textures new since the last frame
-//              fans           the polygons as triangle fans, in runs
-//              prepass        the opaque prefix's DS depth test; each pixel
-//                             keeps its winner (a visibility buffer)
-//              resolve        the winners shaded, once a pixel
-//              tail           the translucent polygons and shadow volumes,
-//                             in list order, run by run
-//   composite  lines upload   engine A's kept lines, through a mapped buffer
-//              composite      pass 1: pixels the 3D plays no part in or simply
-//                             covers; pass 2: colour effects and master
-//                             brightness on the rest, with edge marking and
-//                             fog where the frame has them
+//   draw3d     arena upload   new textures converted to RGB666+A5 once
+//              fans           compact 32-byte indexed vertices directly into
+//                             a mapped ring buffer, coalesced into state runs
+//              raster         single pass with hardware clip-space depth
+//                             (linear Z or reversed-Z W-buffer) so Early-Z
+//                             and Mali FPK run across opaque, cutout, split,
+//                             translucent and stencil-only shadow passes
+//   composite  lines upload   only valid/full planes per line into mapped SSBO
+//              composite      pass 1: class 0/1 pixels (+ master brightness);
+//                             pass 2: colour effects only when a line needs it,
+//                             with independent edge-marking and fog builds
 //
 // The caller has the window's GL context current (the present thread).
 #include "core/types.h"
@@ -56,6 +54,14 @@ public:
   unsigned render(const gpu::Renderer3D::DisplayList& dl, const std::vector<u32>& arena, u32 arena_top, u64 arena_epoch,
                   const gpu::Engine2D::HiresLine* lines, Output output = kShown);
 
+  // Split path for GlFramePresenter: stage `lines` straight from the core's
+  // double-buffered HiresLine array (zero intermediate copy), draw 3D once,
+  // and composite kShown and/or kCaptured without redoing either.
+  void stage_lines(const gpu::Engine2D::HiresLine* lines);
+  bool draw_staged_3d(const gpu::Renderer3D::DisplayList& dl, const std::vector<u32>& arena, u32 arena_top, u64 arena_epoch);
+  unsigned composite_staged(Output output = kShown);
+  void finish_staged();
+
   // Half rate's measure (gl_frame_presenter.h): a fence after a shown frame's
   // work; then whether the GPU is past it (1), not yet (0), or there was none
   // (-1), waiting until `within_ns` after the mark at most (0: not at all).
@@ -66,7 +72,7 @@ public:
   struct Impl;
 private:
   bool draw3d(const gpu::Renderer3D::DisplayList& dl, const std::vector<u32>& arena, u32 arena_top, u64 arena_epoch);
-  unsigned composite(const gpu::Engine2D::HiresLine* lines, Output output);
+  unsigned composite(Output output);
   void bench(const gpu::Renderer3D::DisplayList& dl, const std::vector<u32>& arena, u32 arena_top, u64 arena_epoch,
              const gpu::Engine2D::HiresLine* lines, Output output);
   std::unique_ptr<Impl> d_;
