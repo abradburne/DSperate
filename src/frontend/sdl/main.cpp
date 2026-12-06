@@ -15,11 +15,13 @@
 #include "core/cart/zip.h"
 #include "core/cart/zip_cache.h"
 #include "core/gpu/colour.h"
+#include "core/gpu/gpu_raster.h"
 #include "core/gpu/vk/vk_device.h"
 #include "core/profile.h"
 #include "core/frame_report.h"
 #include "core/input/input_log.h"
 #include "core/state/state.h"
+#include "core/safe_file.h"
 #include "core/io/dsi_nand_persist.h"
 #include "core/io/dsi_title_install.h"
 #include "core/io/dsi_nand_launch.h"
@@ -51,7 +53,20 @@
 #include "gl_frame_presenter.h"
 #include "input.h"
 #include "lid.h"
+#include "host_backlight.h"
+#include "host_leds.h"
+#include "host_battery.h"
+#include "host_clock.h"
+#include "volume_keys.h"
+#include "headphone_jack.h"
+#include "power_key.h"
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include "motion.h"
+#include "frontend/camera_image.h"
 #include "loader_cart.h"
+#include "save_file.h"
 #include "frontend/i18n/i18n.h"
 
 using ds::i18n::tr;
@@ -65,6 +80,8 @@ using ds::i18n::trf;
 #include <nibkit_menu.h>
 #endif
 #include "cpu_gov.h"
+#include "host_hold.h"
+#include "rom_ahead.h"
 #include "pacer.h"
 #include "rt_budget.h"
 #include "vsync_lock.h"
@@ -74,6 +91,7 @@ using ds::i18n::trf;
 #include <dirent.h>
 #include <algorithm>
 #include "mic_alsa.h"
+#include "mic_queue.h"
 
 #include <SDL2/SDL.h>
 #include <sched.h>
@@ -138,7 +156,11 @@ const char* kUsage =
     "                  size. Its BIOS is paths.gba_bios / --gba-bios F (a 16 KB dump), else the\n"
     "                  built-in Cult-of-GBA BIOS. Saves: SRAM, Flash or EEPROM, as the ROM says.\n"
     "  --write-config F  write the default settings file (all keys commented) to F and exit\n"
-    "  --dsi-mode      EXPERIMENTAL. Boot a DSi from its NAND (boot2, then the DSi Launcher)\n"
+    "  --dsi-enhanced / --no-dsi-enhanced  Run a DSi-enhanced game card as a DSi\n"
+    "                  (emu.dsi_enhanced; needs the DSi BIOS pair, and runs heavier: the DSi's CPU is\n"
+    "                  twice as fast). Off, such a card runs as the DS game it also is\n"
+    "  --ds-mode       run a title that works on both consoles (hybrid homebrew) as a DS\n"
+    "  --dsi-mode      Boot a DSi from its NAND (boot2, then the DSi Launcher)\n"
     "                  instead of the DS menu. Needs the DSi BIOS pair (--bios9i F --bios7i F, or\n"
     "                  paths.bios9i/bios7i), a NAND dump with its nocash footer (--dsi-nand F, or\n"
     "                  paths.dsi_nand), --bios9/--bios7 as usual, and the DSi's firmware (--firmware,\n"
@@ -180,6 +202,8 @@ const char* kUsage =
     "                  secondary at least --dominant-threshold of it, and the secondary the room left)\n"
     "                  or a ratio such as 0.5\n"
     "  --dominant-threshold T  the smallest secondary auto accepts, 0.1..0.99 (default 0.25)\n"
+    "  --no-small-screen-fx  the smaller screen of pip and dominant layouts plain: no grid, seams,\n"
+    "                  bilinear or chunky (video.small_screen_fx; --small-screen-fx turns them back on)\n"
     "  --integer-scale [M]  whole panel pixels per DS pixel: under (default when bare; the largest\n"
     "                  that fits, letterboxed) | over (the smallest that covers, cropped, keeping the\n"
     "                  edge between the screens) | off\n"
@@ -214,13 +238,14 @@ const char* kUsage =
     "                  surface (SDL's window surface) | renderer (SDL_Renderer). One that won't open\n"
     "                  falls back to the renderer. video.sink. --disp / --fbdev are --sink disp / fbdev\n"
     "  --gpu-present / --no-gpu-present  scale and lay out the picture off the CPU, into the\n"
-    "                  scanout buffer: a Vulkan render pass, else the Rockchip RGA where the\n"
-    "                  device has one (video.gpu_present = true | rga | vulkan | false; on by default)\n"
+    "                  scanout buffer, in a Vulkan render pass (video.gpu_present; on by default)\n"
     "  --preload-rom / --no-preload-rom  read the whole ROM into memory at load, or page it in as\n"
     "                  the game reads it (cart.preload = auto | true | false; auto preloads a ROM on a\n"
     "                  network share that fits in memory, where a page read mid-frame is a round trip)\n"
     "  --no-audio      run without sound\n"
     "  --volume N      0..100\n"
+    "  --hw-audio      the console's own output stage (audio.hw_filter): a DS's 10 bits and nothing\n"
+    "                  above 16.4 kHz, or a DSi's codec filter (flat to 0.45 fs); --no-hw-audio: off\n"
     "  --audio-buffer X  how much sound is held ahead: auto (the default) or milliseconds;\n"
     "                  audio.buffer_size. Lower is less delay and less slack before a\n"
     "                  late frame is heard as a gap\n"
@@ -229,14 +254,15 @@ const char* kUsage =
     "  --frame-end E   where an emulated frame ends: line0 (default) | vblank (emu.frame_end)\n"
     "  --interp        interpreter instead of the recompiler\n"
     "  --timing M      CPU cycle model: fast (default: constant memory and jump costs, much cheaper)\n"
-    "                  | exact (melonDS's per-access model); emu.timing\n"
+    "                  | exact (melonDS's per-access model) | turbo (fast, the ARM9 charged less than\n"
+    "                  the console's: smoother where a game drops frames, may break others); emu.timing\n"
     "  --aa / --no-aa  3D anti-aliasing (video.aa, off by default): the DS's own edge blend on the\n"
     "                  CPU raster; 4x MSAA on the GPU raster under Vulkan, none under OpenGL ES\n"
-    "  --aa-enhanced   video.aa = enhanced: on the GPU raster with the Vulkan present, 3D edges\n"
-    "                  (texture cut-outs too) are cut at panel density from the polygons' own lines\n"
-    "                  instead: sharper, more CPU. Anywhere else the same as --aa\n"
     "  --gpu3d / --no-gpu3d  the 3D layer drawn on the GPU (video.gpu3d, off by default): Vulkan,\n"
     "                  else OpenGL ES 3.1; the CPU raster where neither works\n"
+    "  --gpu3d-scale N the GPU raster's 3D at N times the DS's resolution, 1 to 4 by halves (1.5, 2.5 ...;\n"
+    "                  video.gpu3d_scale): Vulkan raster with the Vulkan present only, and no finer\n"
+    "                  than the view shows\n"
     "  --frameskip N   skip drawing up to N frames in N+1 (0 = off); emu.frameskip. Skipping runs\n"
     "                  in whole display periods, so on a game that drives its screens on\n"
     "                  alternate frames the limit counts pairs (DS_DEBUG_SKIP=1 shows the period)\n"
@@ -264,6 +290,8 @@ const char* kUsage =
     "  --stats-from N  leave the first N frames out of the frame statistics (DS_FRAME_STATS)\n"
     "  --record F      write the played inputs to F (one record per frame)\n"
     "  --replay F      play the inputs in F instead of the controls; quits at its end\n"
+    "  --replay-then-play  at the end of the --replay the controls take over instead of the run\n"
+    "                  ending (the save stays read-only and the clock frozen, as for the replay)\n"
     "  --rtc-host      run the clock from this machine even under --replay (INEXACT: a game\n"
     "                  that reads the date no longer replays the same, but the firmware's own\n"
     "                  menu needs a real clock to appear at all)\n"
@@ -275,7 +303,8 @@ const char* kUsage =
     "  --internet      the game reaches the real network through the emulated access point, over a\n"
     "                  user-mode TCP/IP stack (no privileges, works on wlan0). Not with local wireless\n"
     "  --dns WHERE     where the game looks up its servers: wiimmfi (the default: Nintendo's own\n"
-    "                  servers were switched off in 2014), host (this machine's resolver), or an address\n"
+    "                  servers were switched off in 2014), wiilink (another revival, 5.161.56.11),\n"
+    "                  host (this machine's resolver), or an address\n"
     "  --load-state F  start from a save state instead of booting the game\n"
     "  --autosave-png F  with emu.autosave, write a PNG of both screens to F beside the auto state\n"
 #if DSPERATE_CHEEVOS
@@ -292,7 +321,9 @@ const char* kUsage =
 #endif
     "  --autoload      start from the auto slot (emu.autosave's state) when there is one\n"
     "  --no-autoload   ignore it for this run, whatever emu.autoload says\n"
-    "  --saves DIR     battery saves go in DIR (paths.saves; default beside the ROM)\n"
+    "  --saves DIR     battery saves go in DIR (paths.saves; default beside the ROM). A game's\n"
+    "                  <rom>.dsv (DraStic) or <rom>.srm (RetroArch) there or beside the ROM is\n"
+    "                  used as found; with more than one, the game asks (emu.save_file)\n"
     "  --states DIR    save states and the auto slot go in DIR (paths.states; default beside the ROM)\n"
     "  --save F        battery save to start from, instead of <rom>.sav\n"
     "                  (a --replay never writes the save back, so a scene repeats)\n"
@@ -358,68 +389,145 @@ std::string save_path(const std::string& rom, const std::string& dir) {
   return dir.empty() ? rom_stem(rom) + ".sav" : dir + "/" + base_name(rom_stem(rom)) + ".sav";
 }
 
-// video.aa: false / true / enhanced. On the GPU raster true is 4x MSAA and
-// enhanced the edge cut, texture cut-out edges included (the cut-out pass);
-// the CPU raster shows the hardware's blend either way. The older mode
-// words still read: accurate / smooth as on, off as off.
+// The battery save's file, and the GBA game's, are chosen when the game
+// starts (save_file.h): emu.save_file / slot2.gba_save_file, else the one
+// file there is, else the player picks.
+std::string strip_ext(const std::string& p) { return p.substr(0, p.size() - 4); }
+
+// video.aa: false / true. On the GPU raster true is 4x MSAA; the CPU raster
+// shows the hardware's blend. The older mode words still read: accurate /
+// enhanced / smooth as on, off as off.
 bool aa_on(const std::string& v) {
   return v == "true" || v == "1" || v == "yes" || v == "on" || v == "accurate" || v == "enhanced" || v == "smooth";
 }
-bool aa_enhanced(const std::string& v) { return v == "enhanced"; }
-void apply_aa(NDS& nds, const std::string& v) { nds.gpu3d.renderer().set_aa(aa_on(v)); nds.gpu3d.renderer().set_aa_enhanced(aa_enhanced(v)); }
+void apply_aa(NDS& nds, const std::string& v) { nds.gpu3d.renderer().set_aa(aa_on(v)); }
 void apply_colour(NDS& nds, const std::string& v) {
   ds::gpu::ColourProfile p;
   if (!ds::gpu::parse_colour_profile(v, p)) std::fprintf(stderr, "video.colour: unknown profile '%s' (off | nds | nds_lite | gba), off\n", v.c_str());
   nds.gpu.set_colour_profile(p);
 }
-// Whether the edge cut runs (the frame loop has why): video.aa = enhanced on
-// the GPU raster (`gpu_on`: it is, or is about to be, the GPU's) through the
-// Vulkan present on every window. DS_EDGE_CUT=0 never, =1 with plain
-// video.aa and on the CPU raster too.
-bool edge_cut_wanted(NDS& nds, const ds::sdl::Display& d1, const ds::sdl::Display& d2, bool dual, bool gpu_on) {
-  static const int cut_env = [] { const char* e = std::getenv("DS_EDGE_CUT"); return e && *e ? *e - '0' : -1; }();
-  auto vk_present = [](const ds::sdl::Display& d) { return d.gpu_present() && !d.rga_present(); };
-  return cut_env != 0 && vk_present(d1) && (!dual || vk_present(d2)) &&
-         nds.gpu3d.renderer().aa() && ((gpu_on && nds.gpu3d.renderer().aa_enhanced()) || cut_env == 1);
+
+// A scale setting (1, 1.5 ... 4) in half units, 2 to 8.
+ds::u32 scale2_of(double x) { return static_cast<ds::u32>(std::clamp(static_cast<int>(x * 2.0 + 0.25), 2, 8)); }
+
+// video.gpu3d_scale as the raster should run now, in half units: the setting,
+// but 1x where the windows cannot merge the raster's image (anything but the
+// Vulkan present, or chunky cells made at the source: the CPU composite then
+// shows the 1x record and a finer image would be drawn for nothing), and no
+// finer than the half step at or above the largest view (a 640x480 view takes
+// 2.5x, its own size; 1024x768 4x).
+ds::u32 gpu3d_scale2_now(ds::u32 setting2, const ds::sdl::Display& d1, const ds::sdl::Display& d2, bool dual) {
+  const char* const e = std::getenv("DS_GPU3D_SCALE");   // overrides the setting, and is not held to the views' size (measurements; the merge's downsample)
+  if (e) setting2 = scale2_of(std::atof(e));
+  if (setting2 <= 2 || !d1.merge3d_ok() || (dual && !d2.merge3d_ok())) return 2;
+  const int view2 = e ? 8 : std::max(d1.max_view_scale2(), dual ? d2.max_view_scale2() : 2);
+  return std::min<ds::u32>(setting2, static_cast<ds::u32>(view2));
 }
 
-void load_save(NDS& nds, const std::string& path) {
-  const ds::sdl::OffRealtime off_rt;
-  if (nds.gba) { ds::sdl::load_gba_save(*nds.gba, path, verbose()); return; }
-  if (!nds.cart) return;
-  FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) {
-    if (!nds.cart->save_type_listed()) VLOG("save: game code not in the save list; the chip is detected on first use\n");
-    return;
+// What the last write of a save or a state could not do, for the frame
+// loop's toast: the player must not go on believing the game is saved.
+std::string g_save_failed;
+
+// False when the save file is there and could not be read: the game must not
+// start, or its first write would replace a save nobody has seen.
+// The DSi cameras' still: emu.dsi_camera_image, a file name in
+// paths.dsi_photos (or a path of its own); none, or one that will not
+// decode, is the colour bars.
+std::string camera_image_path(const ds::sdl::Config& cfg) {
+  const std::string name = cfg.str("emu.dsi_camera_image");
+  if (name.empty()) return "";
+  const std::string dir = cfg.str("paths.dsi_photos");
+  return name.find('/') != std::string::npos || dir.empty() ? name : dir + "/" + name;
+}
+void apply_camera_image(NDS& nds, const ds::sdl::Config& cfg) {
+  const ds::sdl::OffRealtime off_rt;   // a decode is a file read and some milliseconds of work
+  std::string err;
+  if (!ds::frontend::set_camera_image(nds, camera_image_path(cfg), err)) std::fprintf(stderr, "camera: %s; showing the colour bars\n", err.c_str());
+}
+// The pictures in paths.dsi_photos, by name, for the menu's row.
+std::vector<std::string> camera_images(const ds::sdl::Config& cfg) {
+  std::vector<std::string> names;
+  const std::string dir = cfg.str("paths.dsi_photos");
+  std::error_code ec;
+  if (dir.empty()) return names;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    std::string ext = it->path().extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp") names.push_back(it->path().filename().string());
   }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+// DeSmuME ends a .dsv with a 122-byte footer: a line of text, the chip's
+// parameters, a version and a cookie, and DraStic writes it too. The save
+// loaded from such a file is written back with it, so the other emulator goes
+// on reading the file; a .dsv without one stays bare. Empty for any other save.
+std::vector<u8> g_dsv_footer;
+constexpr size_t kDsvFooter = 122;
+
+bool load_save(NDS& nds, const std::string& path) {
+  const ds::sdl::OffRealtime off_rt;
+  g_dsv_footer.clear();
+  if (nds.gba) { ds::sdl::load_gba_save(*nds.gba, path, verbose()); return true; }
+  if (!nds.cart) return true;
   std::vector<u8> data;
-  u8 buf[65536];
-  for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + got);
-  std::fclose(f);
+  std::string read_err;
+  // A read cut short is not a save of another size: nothing is loaded, and no .bak is made from the part read.
+  switch (ds::sdl::read_save_file(path, data, read_err)) {
+    case ds::sdl::ReadResult::Missing:
+      if (!nds.cart->save_type_listed()) VLOG("save: game code not in the save list; the chip is detected on first use\n");
+      return true;
+    case ds::sdl::ReadResult::Error: std::fprintf(stderr, "save: %s\n", read_err.c_str()); return false;
+    case ds::sdl::ReadResult::Ok: break;
+  }
+  // RetroArch reads a bare .srm whatever its compression setting, so it is written back bare.
+  if (ds::sdl::is_rzip_file(path)) std::fprintf(stderr, "save: %s is RetroArch-compressed; it is written back uncompressed, which RetroArch reads\n", path.c_str());
   const ds::cart::Cart::SaveLoad r = nds.cart->load_save(data.data(), data.size());
-  if (r.fitted) { VLOG("save: loaded %zu bytes from %s\n", data.size(), path.c_str()); return; }
+  if (data.size() >= kDsvFooter && !std::memcmp(data.data() + data.size() - 16, "|-DESMUME SAVE-|", 16)) {
+    g_dsv_footer.assign(data.end() - kDsvFooter, data.end());
+    // The image will be written at the chip's size: the footer's three size
+    // fields (the data's, the padded one's, the memory's) say the same.
+    if (!r.fitted && r.chip_bytes) for (size_t at : {size_t{82}, size_t{86}, size_t{98}}) std::memcpy(&g_dsv_footer[at], &r.chip_bytes, 4);
+  }
+  if (r.fitted) { VLOG("save: loaded %zu bytes from %s\n", data.size(), path.c_str()); return true; }
   // First write resizes to the chip's size, which would cut off/pad the
   // player's original: keep it as .bak.
   const std::string bak = path + ".bak";
   if (r.chip_bytes) std::fprintf(stderr, "save: %s is %zu bytes but the game's save chip holds %u; the original is kept as %s\n", path.c_str(), data.size(), r.chip_bytes, bak.c_str());
   else std::fprintf(stderr, "save: %s is %zu bytes, a size no save chip has; ignored, the original is kept as %s\n", path.c_str(), data.size(), bak.c_str());
-  if (FILE* e = std::fopen(bak.c_str(), "rb")) { std::fclose(e); return; }   // earlier original wins
-  if (FILE* o = std::fopen(bak.c_str(), "wb")) {
-    if (std::fwrite(data.data(), 1, data.size(), o) != data.size()) std::fprintf(stderr, "save: cannot write %s\n", bak.c_str());
-    std::fclose(o);
-  }
+  if (FILE* e = std::fopen(bak.c_str(), "rb")) { std::fclose(e); return true; }   // earlier original wins
+  std::string err;
+  if (!ds::write_file_atomic(bak, data.data(), data.size(), err)) std::fprintf(stderr, "save: %s\n", err.c_str());
+  return true;
 }
 
+// The save file a state load left behind the game: kept under this name when
+// the game's next write replaces it (one deep; the newest replaced file wins).
+std::string prestate_bak(const std::string& path) { return path + ".prestate.bak"; }
+
+// Dirty stays set on a failure, so the next flush tries again.
 void write_save(NDS& nds, const std::string& path) {
   if (nds.gba) { ds::sdl::write_gba_save(*nds.gba, path); return; }
   if (!nds.cart || nds.cart->sram().empty()) return;
-  // Write-then-rename: a power cut mid-write leaves the previous file.
-  const std::string tmp = path + ".tmp";
-  FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) { std::fprintf(stderr, "save: cannot write %s\n", tmp.c_str()); return; }
-  const bool ok = std::fwrite(nds.cart->sram().data(), 1, nds.cart->sram().size(), f) == nds.cart->sram().size();
-  std::fclose(f);
-  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) { std::fprintf(stderr, "save: cannot write %s\n", path.c_str()); return; }
+  const bool keep = nds.cart->sram_from_state();
+  std::string err;
+  const std::vector<u8>& sram = nds.cart->sram();
+  std::vector<u8> with_footer;
+  if (!g_dsv_footer.empty()) {
+    with_footer.reserve(sram.size() + g_dsv_footer.size());
+    with_footer.assign(sram.begin(), sram.end());
+    with_footer.insert(with_footer.end(), g_dsv_footer.begin(), g_dsv_footer.end());
+  }
+  const std::vector<u8>& out = g_dsv_footer.empty() ? sram : with_footer;
+  if (!ds::write_file_atomic(path, out.data(), out.size(), err, keep ? prestate_bak(path) : std::string())) {
+    std::fprintf(stderr, "save: %s\n", err.c_str());
+    g_save_failed = "GAME SAVE NOT WRITTEN";
+    return;
+  }
+  if (keep) std::fprintf(stderr, "save: the game wrote its save after a state was loaded; the file it replaced is kept as %s\n", prestate_bak(path).c_str());
+  nds.cart->clear_sram_from_state();
   nds.cart->clear_sram_dirty();
 }
 
@@ -464,7 +572,12 @@ void write_gba_save(NDS& nds, const std::string& path) {
   ds::slot2::GameCart* g = nds.gba_cart();
   if (!g || !g->save_dirty() || path.empty()) return;
   std::string err;
-  if (!ds::slot2::write_save(*g, path, err)) { std::fprintf(stderr, "slot2: %s\n", err.c_str()); return; }
+  if (!ds::slot2::write_save(*g, path, err, g->save_from_state() ? prestate_bak(path) : std::string())) {
+    std::fprintf(stderr, "slot2: %s\n", err.c_str());
+    g_save_failed = "GBA SAVE NOT WRITTEN";
+    return;
+  }
+  g->clear_save_from_state();
   g->clear_save_dirty();
 }
 
@@ -474,6 +587,7 @@ void write_gba_save(NDS& nds, const std::string& path) {
 bool write_png(NDS& nds, const std::string& path, const ds::sdl::Display::Layout& shown, const u32* const* frames = nullptr) {
   using Disp = ds::sdl::Display;
   int w = 0, h = 0;
+  nds.gpu.resolve_split3d();   // a frame split for the present's 3D merge: the file gets the whole picture
   Disp::Layout layout = shown;
   layout.gap = 0; layout.gap_auto = false;   // screen_gap is a panel distance, not part of the game's picture
   Disp::natural_size(layout, 1.0, w, h);
@@ -520,27 +634,177 @@ bool write_png(NDS& nds, const std::string& path, const ds::sdl::Display::Layout
   return true;
 }
 
+std::string code_key(const NDS& nds);
+
 // <GAMECODE>-<timestamp>.png in paths.screenshots (states dir unless set).
-void screenshot(NDS& nds, const std::string& dir, const ds::sdl::Display::Layout& layout, const u32* const* frames = nullptr) {
+bool screenshot(NDS& nds, const std::string& dir, const ds::sdl::Display::Layout& layout, const u32* const* frames = nullptr) {
   ::mkdir(dir.c_str(), 0755);
   char stamp[32];
   const std::time_t now = std::time(nullptr);
   std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&now));
-  const std::string code = game_code(nds);
-  const std::string path = dir + "/" + code + "-" + stamp + ".png";
-  if (write_png(nds, path, layout, frames)) std::fprintf(stderr, "screenshot: %s\n", path.c_str());
+  const std::string path = dir + "/" + code_key(nds) + "-" + stamp + ".png";
+  const bool ok = write_png(nds, path, layout, frames);
+  if (ok) std::fprintf(stderr, "screenshot: %s\n", path.c_str());
+  return ok;
 }
 
-std::string state_path(NDS& nds, const std::string& dir, int slot) {
-  const std::string code = game_code(nds);
-  return dir + "/" + code + "." + std::to_string(slot) + ".dss";
+// The game code as part of a file name: the header's four bytes are the
+// file's word, so anything but a printable character (and '/') becomes '_',
+// as Config::game_path_code does.
+std::string code_key(const NDS& nds) {
+  if (!nds.cart) {   // GBA mode: the GBA header's code (game_code), '/' made safe the same way
+    std::string c = game_code(nds);
+    for (char& ch : c) if (ch == '/') ch = '_';
+    return c;
+  }
+  std::string c;
+  for (int i = 0; i < 4; ++i) { const char ch = nds.cart->header().game_code[i]; c += (ch >= 0x20 && ch < 0x7f && ch != '/') ? ch : '_'; }
+  return c;
+}
+
+// The ROM image a state file was made with (NDS::save_state's HEAD: magic,
+// version, "HEAD", length, game code, identity). False: not a state.
+bool peek_state_ident(const std::string& path, u64& ident) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  u8 h[28];
+  const bool ok = std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "DSST", 4) && !std::memcmp(h + 8, "HEAD", 4);
+  std::fclose(f);
+  if (ok) std::memcpy(&ident, h + 20, 8);
+  return ok;
+}
+
+// A quick fingerprint of a ROM image's contents, for telling apart images
+// whose headers and sizes agree (most hacks): the header and secure area,
+// the file tables (a hack that grows a file moves the ones behind it), and
+// 256 pages spread over the image. About 2 MB read, whatever the ROM's size.
+u64 quick_rom_hash(const NDS& nds) {
+  const ds::cart::Cart& c = *nds.cart;
+  const u32 size = c.rom_size();
+  u64 h = 1469598103934665603ull ^ size;
+  std::vector<u8> buf(0x8000);
+  const auto mix = [&](u32 off, u32 n) {
+    if (off >= size) return;
+    n = std::min(n, size - off);
+    for (u32 done = 0; done < n;) {
+      const u32 take = std::min<u32>(n - done, static_cast<u32>(buf.size()));
+      std::fill(buf.begin(), buf.end(), 0);
+      c.rom_read(off + done, buf.data(), take);
+      for (u32 i = 0; i < take; i += 8) { u64 w; std::memcpy(&w, &buf[i], 8); h = (h ^ w) * 1099511628211ull; }
+      done += take;
+    }
+  };
+  mix(0, 0x8000);
+  mix(c.header().fat_offset, std::min<u32>(c.header().fat_size, 512u << 10));
+  mix(c.header().fnt_offset, std::min<u32>(c.header().fnt_size, 512u << 10));
+  for (u32 i = 0; i < 256; ++i) mix(static_cast<u32>(static_cast<u64>(size) * i / 256) & ~0xFFFu, 0x1000);
+  return h;
+}
+
+// What a game's state files are named by: its code, and for every ROM image
+// with that code after the first one seen (a hack, another revision, homebrew
+// that shares a code) a ".vN" tag, so each image has slots and an auto state
+// of its own. Which image is which is kept in <CODE>.roms beside the states,
+// a line an image, first seen first: the header identity a state records
+// (NDS::rom_id) and the contents' fingerprint. The file is written when a
+// game first has states, and the first image keeps the untagged names.
+// An image is fingerprinted at launch only when its code already has states
+// or a list to compare with. Set by Session::open.
+std::string g_state_key = "NONE";
+
+struct StateOwner {
+  struct Image { u64 id = 0, content = 0; bool known = false; };   // known: the fingerprint was taken (not a list or state from before it)
+  std::string index;            // <dir>/<CODE>.roms; empty with no cartridge
+  std::vector<Image> images;
+  u64 id = 0;
+  bool listed = false;          // this image is in the file
+} g_state_owner;
+
+bool write_state_index(const StateOwner& o) {
+  std::string text, err;
+  for (const StateOwner::Image& im : o.images) {
+    char line[48];
+    if (im.known) std::snprintf(line, sizeof line, "%016llx %016llx\n", static_cast<unsigned long long>(im.id), static_cast<unsigned long long>(im.content));
+    else std::snprintf(line, sizeof line, "%016llx\n", static_cast<unsigned long long>(im.id));
+    text += line;
+  }
+  if (ds::write_file_atomic(o.index, text.data(), text.size(), err)) return true;
+  std::fprintf(stderr, "state: %s\n", err.c_str());
+  return false;
+}
+
+std::string state_key_for(const NDS& nds, const std::string& dir) {
+  const std::string code = code_key(nds);
+  StateOwner& o = g_state_owner;
+  o = StateOwner{};
+  if (!nds.cart) return code;
+  o.index = dir + "/" + code + ".roms";
+  o.id = nds.rom_id;
+  if (FILE* f = std::fopen(o.index.c_str(), "r")) {
+    char line[96];
+    while (std::fgets(line, sizeof line, f) && o.images.size() < 99) {
+      unsigned long long id = 0, content = 0;
+      const int n = std::sscanf(line, "%llx %llx", &id, &content);
+      if (n >= 1) o.images.push_back({id, content, n == 2});
+    }
+    std::fclose(f);
+  }
+  if (o.images.empty()) {
+    // No list yet. The untagged states say whose they are, by header: nobody's
+    // (nothing to compare with, and nothing to write until a state is made),
+    // this header's (taken as this image's: states from before the
+    // fingerprint cannot say more), or another's, which is then the first.
+    u64 other = 0; bool ours = false, theirs = false; time_t newest = 0;
+    std::vector<std::string> names = {dir + "/" + code + ".auto.dss"};
+    for (int i = 0; i < 10; ++i) names.push_back(dir + "/" + code + "." + std::to_string(i) + ".dss");
+    for (const std::string& n : names) {
+      u64 id = 0; struct stat st;
+      if (!peek_state_ident(n, id) || stat(n.c_str(), &st) != 0) continue;
+      if (id == nds.rom_id) ours = true;
+      else if (!theirs || st.st_mtime > newest) { theirs = true; other = id; newest = st.st_mtime; }
+    }
+    if (!ours && !theirs) return code;
+    if (!ours) o.images.push_back({other, 0, false});
+  }
+  const u64 content = quick_rom_hash(nds);
+  size_t at = 0;
+  for (; at < o.images.size(); ++at) {
+    const StateOwner::Image& im = o.images[at];
+    if (im.id == nds.rom_id && (!im.known || im.content == content)) break;
+  }
+  const bool fresh = at == o.images.size();
+  if (fresh) o.images.push_back({nds.rom_id, content, true});
+  if (fresh || !o.images[at].known) {
+    o.images[at].content = content; o.images[at].known = true;
+    if (!write_state_index(o)) {
+      // Nowhere to remember it: the shared names, as before, and say so.
+      if (at) std::fprintf(stderr, "state: this ROM shares its state slots with another that has the same game code\n");
+      return code;
+    }
+    if (fresh && at) std::fprintf(stderr, "state: another ROM image with the game code %s has states here; this one's are named %s.v%zu.*\n", code.c_str(), code.c_str(), at + 1);
+  }
+  o.listed = true;
+  return at == 0 ? code : code + ".v" + std::to_string(at + 1);
+}
+
+// A game's first state: from here on another image with its code has
+// something to be told apart from, so this one goes on the list.
+void note_state_saved(const NDS& nds) {
+  StateOwner& o = g_state_owner;
+  if (o.listed || o.index.empty() || !nds.cart || nds.rom_id != o.id) return;
+  o.images.push_back({o.id, quick_rom_hash(nds), true});
+  o.listed = write_state_index(o);
+  if (!o.listed) o.images.pop_back();
+}
+
+std::string state_path(NDS&, const std::string& dir, int slot) {
+  return dir + "/" + g_state_key + "." + std::to_string(slot) + ".dss";
 }
 
 // ".auto" rather than a number so it can't collide with a player slot and
 // refresh_slots() (walks 0..9) leaves it off the menu; reached only via --load-state.
-std::string auto_state_path(NDS& nds, const std::string& dir) {
-  const std::string code = game_code(nds);
-  return dir + "/" + code + ".auto.dss";
+std::string auto_state_path(NDS&, const std::string& dir) {
+  return dir + "/" + g_state_key + ".auto.dss";
 }
 
 // Auto slot as the starting point when emu.autoload is set and it exists.
@@ -673,14 +937,14 @@ bool save_state_file(NDS& nds, const std::string& path, const ds::sdl::Display::
   if (!nds.save_state(w, err)) { std::fprintf(stderr, "state: cannot save: %s\n", err.c_str()); return false; }
   write_layout_chunk(w, layout);
   write_cheevos_chunk(w);
-  const std::string tmp = path + ".tmp";
-  FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) { std::fprintf(stderr, "state: cannot write %s\n", tmp.c_str()); return false; }
-  const bool ok = std::fwrite(w.data().data(), 1, w.data().size(), f) == w.data().size();
-  std::fclose(f);
-  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) { std::fprintf(stderr, "state: cannot write %s\n", path.c_str()); return false; }
+  if (!ds::write_file_atomic(path, w.data().data(), w.data().size(), err)) {
+    std::fprintf(stderr, "state: %s\n", err.c_str());
+    g_save_failed = "STATE NOT WRITTEN";
+    return false;
+  }
   std::fprintf(stderr, "state: saved %s (%zu KB)\n", path.c_str(), w.data().size() >> 10);
   write_state_picture(nds, path);
+  note_state_saved(nds);
   return true;
 }
 
@@ -688,8 +952,8 @@ bool save_state_file(NDS& nds, const std::string& path, const ds::sdl::Display::
 // format); not for an empty/unreadable slot. Shown on the slot row.
 std::string g_state_refused;
 
-// False if unusable, machine untouched; caller must reset if this fails
-// after the load began. `layout` is set only if the state carries one.
+// False if unusable: the machine is as it was (NDS::load_state puts it back
+// when a load fails part way). `layout` is set only if the state carries one.
 bool load_state_file(NDS& nds, const std::string& path, ds::sdl::Display::Layout& layout, bool& layout_loaded) {
   const ds::sdl::OffRealtime off_rt;
   layout_loaded = false;
@@ -787,7 +1051,8 @@ struct Session {
   std::string game_ini;         // per-game settings; empty when there is no cart
   std::string states_dir;       // save states (and the autosave's PNG)
   std::string shots_dir;        // manual screenshots (F9); paths.screenshots, else states_dir
-  std::string sav;              // battery save
+  std::string sav;              // battery save: the .sav until the game starts and one is chosen
+  bool sav_pinned = false;      // --save named it
   std::string gba_sav;          // the slot-2 GBA game's save; empty with no game in slot 2
   std::string cheats_on_path;   // which cheats are on, one name per line
   ds::cheat::GameCheats cheats; // the database entry for this ROM; the menu points at its groups
@@ -806,7 +1071,9 @@ void Session::open(NDS& nds, const ds::sdl::Config& cfg, const std::string& rom,
   rom_dir = slash == std::string::npos ? "." : rom_path.substr(0, slash);
   states_dir = cfg.str("paths.states", rom_dir);
   shots_dir = cfg.str("paths.screenshots", states_dir);
+  g_state_key = state_key_for(nds, states_dir);
   sav = save_arg ? std::string(save_arg) : save_path(rom_path, cfg.str("paths.saves"));
+  sav_pinned = save_arg != nullptr;
   game_ini.clear();
   if (has_game(nds)) {
     game_ini = ds::sdl::Config::game_path_rom(rom_path);
@@ -878,7 +1145,7 @@ void Session::open(NDS& nds, const ds::sdl::Config& cfg, const std::string& rom,
   }
   // Names, not indices: a database update renumbers; a stale name is dropped.
   if (!cheats.codes.empty())
-    cheats_on_path = states_dir + "/" + game_code(nds) + ".cheats";
+    cheats_on_path = states_dir + "/" + code_key(nds) + ".cheats";
 }
 
 void Session::load_enabled(NDS& nds) const {
@@ -1014,19 +1281,8 @@ ds::sdl::Rect draw_label(const ds::sdl::Canvas& d, const char* text, bool right)
 // Slot digit or status ("STATE 3 SAVED") shown after a state hotkey.
 constexpr int SLOT_OSD_FRAMES = 90;
 
-// White blended over the whole screen at `alpha`, fading over FLASH_FRAMES.
-// Drawn into the presented buffer, not the GPU framebuffers, so it's excluded from screenshots.
-constexpr int FLASH_FRAMES = 12;
-void draw_flash(const ds::sdl::Canvas& d, u32 alpha) {
-  if (d.w <= 0 || d.h <= 0) return;
-  std::vector<u32> white(static_cast<size_t>(d.w), 0xFFFFFFFFu);
-  for (int y = 0; y < d.h; ++y)
-    ds::sdl::Display::blend_row(d.px + static_cast<size_t>(y) * d.pitch, white.data(), static_cast<size_t>(d.w), alpha);
-}
-
-// SIGTERM (a launcher putting the game away, or shutdown) and Ctrl-C end the
-// frame loop the way Menu does: the auto state and the battery save are
-// written, then it exits 0.
+// A launcher's SIGTERM (or Ctrl-C) ends the frame loop as the menu's quit
+// does: the auto state and the battery save are written, then it exits 0.
 std::atomic<int> g_signalled{0};
 #if defined(_WIN32)
 void on_signal(int) { g_signalled = 1; }
@@ -1041,7 +1297,10 @@ void take_quit_signals() {
   sigemptyset(&quit);
   sigaddset(&quit, SIGINT);
   sigaddset(&quit, SIGTERM);
+  sigaddset(&quit, SIGHUP);    // the terminal or the session going away ends the run as SIGTERM does, saves written
+  sigaddset(&quit, SIGQUIT);
   pthread_sigmask(SIG_BLOCK, &quit, nullptr);
+  std::signal(SIGPIPE, SIG_IGN);   // a closed stderr or socket is a failed write, not the end of the process
   std::thread([quit] {
     for (int sig = 0;;)
       if (sigwait(&quit, &sig) == 0) g_signalled = 1;
@@ -1112,9 +1371,9 @@ struct VideoSetup {
   int    chunky_cell = -1;
   u32    chunky_thresh = 180 * 256;
   ds::sdl::Display::Layout layout;
+  bool   small_screen_fx = true;   // video.small_screen_fx: effects on the smaller screen too
   std::vector<ds::sdl::Display::Mode> layout_cycle;
   bool   gpu_present = false;
-  ds::sdl::Display::GpuPresentMode gpu_mode = ds::sdl::Display::GpuPresentMode::Auto;   // video.gpu_present: true (auto: Vulkan, else RGA) | rga | vulkan
   // Boot-only, see above.
   ds::frontend::Sink panel_sink = ds::frontend::Sink::Count;   // Disp/Fbdev when one owns the panel (frontend/video/select.h)
   ds::frontend::Sink want_sink = ds::frontend::Sink::Count;    // explicit video.sink among the window sinks
@@ -1158,7 +1417,7 @@ bool parse_video(const ds::sdl::Config& cfg, VideoSetup& vs) {
   // Read here, not at boot only, so reopening for a menu change keeps it.
   {
     const std::string g = cfg.str("video.gpu_present", "true");
-    vs.gpu_mode = g == "rga" ? Disp::GpuPresentMode::Rga : g == "vulkan" ? Disp::GpuPresentMode::Vulkan : Disp::GpuPresentMode::Auto;
+    // "vulkan" and "rga" are values older configs carry (the RGA present is gone): on.
     vs.gpu_present = g == "rga" || g == "vulkan" || g == "true" || g == "auto" || g == "on" || g == "1";
   }
   vs.vsync = cfg.flag("video.vsync", true);
@@ -1214,6 +1473,7 @@ bool parse_video(const ds::sdl::Config& cfg, VideoSetup& vs) {
       vs.layout.dominant = std::clamp(v, 0.1, 0.99);
     }
     vs.layout.dominant_min = std::clamp(cfg.real("video.dominant_threshold", 0.25), 0.1, 0.99);
+    vs.small_screen_fx = cfg.flag("video.small_screen_fx", true);
   }
   return true;
 }
@@ -1228,7 +1488,6 @@ bool sync_dual_modes(ds::sdl::Display& a, ds::sdl::Display& b) {
   return a.scaling() == b.scaling();
 }
 
-// Split from parse_video so a settings change can close the windows and
 // The GLES present (gl_present.h) for hi-res 3D, and at 1x on the renderer
 // sink for a window a screen with nearest scaling: the GL work runs on the
 // present thread, so the emulation thread does not wait for each panel's
@@ -1237,9 +1496,10 @@ bool wants_gl(const VideoSetup& vs) {
   return vs.hires3d > 1 || (vs.want_sink == ds::frontend::Sink::Renderer && vs.dual_window && !vs.linear);
 }
 
+// Split from parse_video so a settings change can close the windows and
 // come back through here with new values.
 bool open_displays(const VideoSetup& vs, ds::sdl::Display& display, ds::sdl::Display& display2) {
-  display.set_gpu_present(vs.gpu_present, vs.gpu_mode); display2.set_gpu_present(vs.gpu_present, vs.gpu_mode);
+  display.set_gpu_present(vs.gpu_present); display2.set_gpu_present(vs.gpu_present);
   const bool gl = wants_gl(vs);
   display.set_gl(gl); display2.set_gl(gl);
   if (vs.dual_window) {
@@ -1263,6 +1523,7 @@ bool open_displays(const VideoSetup& vs, ds::sdl::Display& display, ds::sdl::Dis
   display.set_grid_strength(vs.linear ? 0.0 : vs.grid_s);
   display.set_lcd_shader(vs.lcd);
   display.set_seam_blend(vs.seam_blend);
+  display.set_small_screen_fx(vs.small_screen_fx);
   if (!vs.linear) display.set_disp_grid(static_cast<u8>(((256 - vs.grid) * 255) / 256));
   return display.open("DSperate", vs.scale, vs.fullscreen, vs.linear, vs.vsync, vs.layout);
 }
@@ -1354,6 +1615,61 @@ const char* extra_default(const char* key, bool pad, const ds::sdl::Config& cfg)
 namespace {
 // RESET on a game started from the game list: main() starts the process over.
 bool g_restart = false;
+// POWER CYCLE / SWAP: the command line main() starts over with instead of its own.
+std::vector<std::string> g_restart_args;
+// Under OSperate's supervisor (OSperate/docs/contract.md): OSPERATE=1 and OSPERATE_RUN set. A restart
+// is then handed over ($OSPERATE_RUN/next, exit 72) rather than done here, and QUIT powers off.
+bool g_supervised = false;
+int  g_exit_code = 0;   // what main() returns to the supervisor when nothing restarts here
+constexpr int kExitPowerOff = 70, kExitRelaunch = 72;
+int  g_control = -1;    // OSPERATE_CONTROL: DSperate's end of the supervisor's control socket
+
+// Asks the supervisor to put the handheld to sleep; true once it has woken (contract: control socket).
+bool request_suspend() {
+  if (g_control < 0 || send(g_control, "suspend", 7, MSG_NOSIGNAL) != 7) return false;
+  pollfd p{g_control, POLLIN, 0};
+  if (poll(&p, 1, 60000) <= 0) return false;   // monotonic: the time asleep does not count
+  char reply[32];
+  const ssize_t n = recv(g_control, reply, sizeof reply, 0);
+  return n == 7 && std::memcmp(reply, "resumed", 7) == 0;
+}
+
+// The command line the supervisor starts next (contract: one argument a line, no argv[0]).
+bool write_next_command(const std::vector<std::string>& args) {
+  const std::string dir = std::getenv("OSPERATE_RUN");
+  const std::string tmp = dir + "/next.tmp", path = dir + "/next";
+  std::FILE* f = std::fopen(tmp.c_str(), "w");
+  if (!f) { std::fprintf(stderr, "osperate: cannot write %s: %s\n", tmp.c_str(), std::strerror(errno)); return false; }
+  for (size_t i = 1; i < args.size(); ++i) { std::fputs(args[i].c_str(), f); std::fputc('\n', f); }
+  const bool ok = std::fflush(f) == 0 && fsync(fileno(f)) == 0;
+  std::fclose(f);
+  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+    std::fprintf(stderr, "osperate: cannot write %s: %s\n", path.c_str(), std::strerror(errno));
+    std::remove(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+// The command line again without the game: the ROM (argument `rom_argi`) and
+// every flag that only means something for it or picks the console, then
+// `game`: BootMenu.nds or BootMenuDSi.nds boot that console's own menu.
+std::vector<std::string> command_line_for(int argc, char** argv, int rom_argi, const std::string& game) {
+  static const char* const kDrop[] = {"--dsi-mode", "--ds-mode", "--dsi-menu", "--dsi-enhanced", "--no-dsi-enhanced"};
+  static const char* const kDropWithValue[] = {"--dsi-tmd", "--save", "--load-state", "--gba-rom"};
+  std::vector<std::string> out;
+  for (int i = 0; i < argc; ++i) {
+    if (i == rom_argi) continue;
+    if (i > 0 && std::any_of(std::begin(kDrop), std::end(kDrop), [&](const char* f) { return !std::strcmp(argv[i], f); })) continue;
+    if (i > 0 && i + 1 < argc && std::any_of(std::begin(kDropWithValue), std::end(kDropWithValue), [&](const char* f) { return !std::strcmp(argv[i], f); })) { ++i; continue; }
+    out.emplace_back(argv[i]);
+  }
+  out.push_back(game);
+  return out;
+}
+std::vector<std::string> firmware_command_line(int argc, char** argv, int rom_argi, bool dsi) {
+  return command_line_for(argc, argv, rom_argi, dsi ? "BootMenuDSi.nds" : "BootMenu.nds");
+}
 }
 
 #if DSPERATE_NIBKIT_MENU
@@ -1448,11 +1764,13 @@ static int run(int argc, char** argv) {
   take_quit_signals();
   take_crash_signals();
   const char* rom = nullptr;
+  int rom_argi = -1;                  // argv index of the ROM, for POWER CYCLE / SWAP's command line
   const char* config_arg = nullptr;
   long frame_limit = 0;
   const char *record = nullptr, *replay = nullptr, *save_arg = nullptr, *load_state = nullptr;
   bool clear_cache = false;
   bool rtc_host = false;              // --rtc-host: real clock even under replay
+  bool replay_then_play = false;      // --replay-then-play: the controls take over where the replay ends
   const char* lan_host = nullptr; const char* lan_join = nullptr; const char* lan_name = "DSperate"; bool netplay = false;
   bool lan_guest = false;             // net.mode = guest: join only, never host
   bool lan_name_set = false;          // --lan-name given, so nickname must not override it
@@ -1461,6 +1779,7 @@ static int run(int argc, char** argv) {
   long stats_from = 0;   // frames run but left out of timing statistics
   bool dsi_mode = false;
   bool gba_flag = false;              // --gba: the ROM is a GBA cartridge
+  bool ds_mode = false;          // --ds-mode: a title that can run either way runs as a DS
   const char* bios9i = nullptr; const char* bios7i = nullptr; const char* dsi_nand = nullptr;
   const char* dsi_title = nullptr; const char* dsi_tmd = nullptr; bool dsi_offline = false, dsi_hide_installed = false, dsi_menu = false;
   bool dsi_hle = false;          // --dsi-mode with title and no NAND: launcher hand-off, BIOS pair only
@@ -1493,6 +1812,9 @@ static int run(int argc, char** argv) {
     else if (flag("--dsi-mode")) dsi_mode = true;
     else if (flag("--gba")) gba_flag = true;
     else if (arg("--gba-bios")) cli.set("paths.gba_bios", argv[++i]);
+    else if (flag("--dsi-enhanced")) cli.set("emu.dsi_enhanced", "true");
+    else if (flag("--no-dsi-enhanced")) cli.set("emu.dsi_enhanced", "false");
+    else if (flag("--ds-mode")) ds_mode = true;
     else if (arg("--bios9i")) bios9i = argv[++i];
     else if (arg("--bios7i")) bios7i = argv[++i];
     else if (arg("--dsi-nand")) dsi_nand = argv[++i];
@@ -1514,6 +1836,8 @@ static int run(int argc, char** argv) {
     else if (arg("--screen-gap")) cli.set("video.screen_gap", argv[++i]);
     else if (arg("--dominant-ratio")) cli.set("video.dominant_ratio", argv[++i]);
     else if (arg("--dominant-threshold")) cli.set("video.dominant_threshold", argv[++i]);
+    else if (flag("--small-screen-fx")) cli.set("video.small_screen_fx", "true");
+    else if (flag("--no-small-screen-fx")) cli.set("video.small_screen_fx", "false");
     else if (flag("--integer-scale")) cli.set("video.integer_scale", optional("under"));
     else if (arg("--frames")) frame_limit = std::atol(argv[++i]);
     else if (flag("--rtc-host")) rtc_host = true;
@@ -1526,6 +1850,7 @@ static int run(int argc, char** argv) {
     else if (flag("--clear-cache")) clear_cache = true;
     else if (arg("--record")) record = argv[++i];
     else if (arg("--replay")) replay = argv[++i];
+    else if (flag("--replay-then-play")) replay_then_play = true;
     else if (arg("--save")) save_arg = argv[++i];
     else if (arg("--saves")) cli.set("paths.saves", argv[++i]);
     else if (arg("--gba-rom")) { cli.set("slot2.gba", argv[++i]); cli.set("slot2.ask", "false"); }
@@ -1562,6 +1887,8 @@ static int run(int argc, char** argv) {
     else if (flag("--no-gpu-present")) cli.set("video.gpu_present", "false");
     else if (flag("--no-audio")) cli.set("audio.enabled", "false");
     else if (arg("--volume")) cli.set("audio.volume", argv[++i]);
+    else if (flag("--hw-audio")) cli.set("audio.hw_filter", "true");
+    else if (flag("--no-hw-audio")) cli.set("audio.hw_filter", "false");
     else if (arg("--audio-buffer")) cli.set("audio.buffer_size", argv[++i]);
     else if (arg("--speed")) cli.set("emu.speed", argv[++i]);
     else if (arg("--limiter")) cli.set("emu.limiter", argv[++i]);
@@ -1575,16 +1902,17 @@ static int run(int argc, char** argv) {
     else if (flag("--frameskip-capture")) cli.set("emu.frameskip_capture", "true");
     else if (flag("--no-frameskip-capture")) cli.set("emu.frameskip_capture", "false");
     else if (flag("--aa")) cli.set("video.aa", "true");
-    else if (flag("--aa-enhanced")) cli.set("video.aa", "enhanced");
+    else if (flag("--aa-enhanced")) cli.set("video.aa", "true");   // the old enhanced mode: now plain --aa
     else if (flag("--no-aa")) cli.set("video.aa", "false");
     else if (flag("--gpu3d")) cli.set("video.gpu3d", "true");
     else if (flag("--preload-rom")) cli.set("cart.preload", "true");
     else if (flag("--no-preload-rom")) cli.set("cart.preload", "false");
     else if (flag("--no-gpu3d")) cli.set("video.gpu3d", "false");
+    else if (arg("--gpu3d-scale")) cli.set("video.gpu3d_scale", argv[++i]);
     else if (flag("--version")) { std::printf("DSperate %s (%s)\n", kDsperateVersion, kDsperateCommit); return 0; }
     else if (flag("--help")) { std::fputs(kUsage, stderr); return 0; }
     else if (argv[i][0] == '-' && argv[i][1] == '-') { std::fprintf(stderr, "unknown option %s\n", argv[i]); std::fputs(kUsage, stderr); return 2; }
-    else rom = argv[i];
+    else { rom = argv[i]; rom_argi = i; }
   }
   // BootMenuDSi.nds is --dsi-mode, the way BootMenu.nds is a firmware boot;
   // neither file has to exist. ROM is dropped, becoming the cartless DSi boot.
@@ -1618,22 +1946,64 @@ static int run(int argc, char** argv) {
     for (const ds::i18n::Language& l : ds::i18n::languages()) langs.push_back({l.code, l.name});
     ds::sdl::set_ui_languages(langs);
   }
+  ds::sdl::set_camera_images(camera_images(cfg));
+  // A ROM that can run on either console. Hybrid homebrew carries a DSiWare
+  // title ID and was taken for DSiWare above: without the DSi BIOS (or under
+  // --ds-mode) it runs as the DS program it also is. A DSi-enhanced game card
+  // runs as a DS game unless emu.dsi_enhanced asks for the DSi; a DSi-only
+  // card has no other way to run.
+  bool dsi_card = false;
+  {
+    u8 unit = 0; u32 title_hi = 0;
+    const bool header = rom && !rom_shortcut && ds::io::file_dsi_header(rom, unit, title_hi);
+    const auto exists = [&](const char* given, const char* key) { const std::string p = given ? std::string(given) : cfg.str(key); return !p.empty() && std::filesystem::exists(p); };
+    const bool have_bios = exists(bios9i, "paths.bios9i") && exists(bios7i, "paths.bios7i");
+    if (dsi_mode && !dsi_mode_asked && header && unit == 2 && (ds_mode || !have_bios)) {
+      dsi_mode = false;
+      if (!ds_mode) std::fprintf(stderr, "console: DS (%s also runs as a DSi, with the DSi BIOS pair in paths.bios9i/paths.bios7i)\n", rom);
+    } else if (!dsi_mode && !dsi_nand && header && (unit & 2) && title_hi != 0x00030004 && !(ds_mode && unit == 2)) {
+      ds::sdl::Config game = cfg;   // the game's own files can turn it on for that game
+      char code[4];
+      if (peek_game_code(rom, code)) game.load(ds::sdl::Config::game_path_code(code));
+      game.load(ds::sdl::Config::game_path_rom(rom));
+      const bool want = unit == 3 || (cli.has("emu.dsi_enhanced") ? cli.flag("emu.dsi_enhanced", false) : game.flag("emu.dsi_enhanced", false));
+      if (want && have_bios) dsi_mode = dsi_card = true;
+      else if (want) std::fprintf(stderr, unit == 3 ? "%s is a DSi-only card and needs the DSi BIOS pair: --bios9i/--bios7i, or paths.bios9i/paths.bios7i\n"
+                                                    : "console: DS (emu.dsi_enhanced needs the DSi BIOS pair, paths.bios9i/paths.bios7i, to run %s as a DSi)\n", rom);
+      if (want && !have_bios && unit == 3) return 2;
+    }
+  }
   // paths.dsi_nand stands in for --dsi-nand only under --dsi-mode.
   const std::string dsi_nand_cfg = dsi_mode_asked && !dsi_nand ? cfg.str("paths.dsi_nand") : std::string();
   if (!dsi_nand_cfg.empty()) dsi_nand = dsi_nand_cfg.c_str();
+  // Started with nothing named at all: loader.console picks which console's menu boots
+  // (the menu's SWAP row sets it). Back to the DS menu when the DSi's files are not all there.
+  auto file_ok = [](const std::string& p) { return !p.empty() && std::filesystem::exists(p); };
+  const std::string console_nand = dsi_nand ? std::string(dsi_nand) : cfg.str("paths.dsi_nand");
+  const bool dsi_files_ok = file_ok(console_nand) &&
+                            file_ok(bios9i ? std::string(bios9i) : cfg.str("paths.bios9i")) && file_ok(bios7i ? std::string(bios7i) : cfg.str("paths.bios7i"));
+  // off (the default): a CFW's launcher decides where to go, so no POWER CYCLE or SWAP rows either.
+  const std::string console_pick = cfg.str("loader.console", "off");
+  const bool console_rows = console_pick == "ds" || console_pick == "dsi";
+  if (!console_rows && console_pick != "off")
+    std::fprintf(stderr, "loader.console = %s: not off, ds or dsi; taken as off\n", console_pick.c_str());
+  if (rom_argi < 0 && !dsi_mode && console_pick == "dsi") {
+    if (dsi_files_ok) { dsi_mode = true; dsi_mode_by = "loader.console = dsi"; dsi_nand = console_nand.c_str(); }
+    else std::fprintf(stderr, "loader.console = dsi, but the DSi BIOS pair or NAND is missing: booting the DS menu\n");
+  }
   if (!dsi_hide_installed) dsi_hide_installed = cfg.flag("emu.dsi_hide_installed", false);
   const std::string shortcut_nand = dsi_nand ? std::string(dsi_nand) : cfg.str("paths.dsi_nand");
   if (dsi_mode) {
     // A game named with a NAND is DSiWare, installed into the session's NAND.
-    dsi_hle = !dsi_nand && rom;
+    dsi_hle = !dsi_nand && rom && !dsi_card;
     if (!dsi_nand && !rom) { std::fprintf(stderr, "%s needs --dsi-nand (or paths.dsi_nand in %s) or a DSiWare title\n", dsi_mode_by, global_ini.c_str()); return 2; }
     if (dsi_hle && dsi_menu) { std::fprintf(stderr, "--dsi-menu needs --dsi-nand: without one there is no DSi Menu to boot\n"); return 2; }
     // Without a NAND the title goes in the slot (NDS::prepare_dsi_hle).
-    if (!dsi_hle) { dsi_title = rom; rom = nullptr; }
+    if (!dsi_hle && !dsi_card) { dsi_title = rom; rom = nullptr; }
   }
-  auto apply_cli = [&] { for (const char* k : {"paths.bios9", "paths.bios7", "paths.firmware", "paths.gba_bios", "paths.saves", "paths.states", "video.scale", "video.hires3d", "video.dual_window", "video.layout", "video.screen", "video.pip_alpha", "video.screen_gap", "video.dominant_ratio", "video.dominant_threshold", "video.integer_scale",
+  auto apply_cli = [&] { for (const char* k : {"paths.bios9", "paths.bios7", "paths.firmware", "paths.gba_bios", "paths.saves", "paths.states", "video.scale", "video.hires3d", "video.dual_window", "video.layout", "video.screen", "video.pip_alpha", "video.screen_gap", "video.dominant_ratio", "video.dominant_threshold", "video.small_screen_fx", "video.integer_scale",
                                               "video.fullscreen", "video.linear", "video.lcd_grid", "video.lcd_shader", "video.colour", "video.chunky", "video.chunky_threshold", "video.chunky_cell", "video.seam", "video.sink", "video.disp", "video.fbdev", "video.gpu_present", "video.vsync", "audio.enabled", "audio.volume",
-                                              "audio.mic", "emu.jit", "emu.timing", "emu.speed", "emu.limiter", "emu.pacing", "audio.buffer_size", "audio.latency_frames", "emu.frameskip", "emu.frameskip_mode", "emu.frameskip_capture", "emu.frame_end", "emu.input_at", "video.aa", "video.gpu3d", "cart.preload", "emu.autosave_png", "emu.autoload", "cheevos.enabled", "cheevos.token_file", "cheevos.username"}) if (cli.has(k)) cfg.set(k, cli.str(k)); };
+                                              "audio.mic", "emu.jit", "emu.timing", "emu.speed", "emu.limiter", "emu.pacing", "emu.frame_end", "emu.input_at", "audio.buffer_size", "audio.latency_frames", "audio.hw_filter", "emu.frameskip", "emu.frameskip_mode", "emu.frameskip_capture", "video.aa", "video.gpu3d", "video.gpu3d_scale", "cart.preload", "emu.autosave_png", "emu.autoload", "cheevos.enabled", "cheevos.token_file", "cheevos.username"}) if (cli.has(k)) cfg.set(k, cli.str(k)); };
   apply_cli();
 #if DSPERATE_CHEEVOS
   // RetroAchievements, Casual mode (started further down, when asked for). Declared
@@ -1671,6 +2041,22 @@ static int run(int argc, char** argv) {
   const std::string dsi_fw = cfg.str("paths.dsi_firmware");
   const bool have_dsi_fw = !dsi_fw.empty() && std::filesystem::exists(dsi_fw);
   const std::string fw = dsi_mode && have_dsi_fw && !cli.has("paths.firmware") ? dsi_fw : cfg.str("paths.firmware");
+  // One owner for the DS and the DSi (emu.dsi_user_sync, on by default): both
+  // firmware images keep their settings in the same override
+  // (paths.firmware_override, else beside the DS dump, else beside the DSi's),
+  // and the DSi's TWLCFG follows it (NDS::sync_dsi_owner). Off, the DSi
+  // firmware has its own override beside its dump and TWLCFG is left alone.
+  const bool owner_sync = cfg.flag("emu.dsi_user_sync", true);
+  auto override_for = [&](const std::string& image) -> std::string {
+    const bool dsi_image = !dsi_fw.empty() && image == dsi_fw;
+    if (!dsi_image || owner_sync) {
+      const std::string set = cfg.str("paths.firmware_override");
+      if (!set.empty()) return set;
+      const std::string ds_fw = cfg.str("paths.firmware");
+      if (!ds_fw.empty() && std::filesystem::exists(ds_fw)) return ds_fw + ".ovr";
+    }
+    return image + ".ovr";
+  };
   const std::string dsi_bios9i = bios9i ? std::string(bios9i) : cfg.str("paths.bios9i");
   const std::string dsi_bios7i = bios7i ? std::string(bios7i) : cfg.str("paths.bios7i");
   auto have_dsi_bios = [&] { return !dsi_bios9i.empty() && !dsi_bios7i.empty() && std::filesystem::exists(dsi_bios9i) && std::filesystem::exists(dsi_bios7i); };
@@ -1726,9 +2112,13 @@ static int run(int argc, char** argv) {
   std::optional<ds::sdl::OffRealtime> startup_off_rt(std::in_place);
   // CPU timing model (core/cpu/timing_mode.h), fixed before anything runs or
   // the recompiler emits its stubs. DS_TIMING wins.
-  if (cfg.has("emu.timing") && !std::getenv("DS_TIMING")) ds::g_fast_timing = cfg.str("emu.timing") != "exact";
-  if (ds::g_fast_timing && !ds::kFastTimingAvailable) { ds::g_fast_timing = false; std::fprintf(stderr, "cpu timing: exact (the ARMv7 recompiler implements the exact model only)\n"); }
-  VLOG("cpu timing: %s\n", ds::g_fast_timing ? "fast" : "exact");
+  if (cfg.has("emu.timing") && !std::getenv("DS_TIMING") && !ds::set_timing(cfg.str("emu.timing").c_str()))
+    std::fprintf(stderr, "config: emu.timing = %s is not exact, fast or turbo; fast\n", cfg.str("emu.timing").c_str());
+  // A DSi session runs on the exact model unless told otherwise: the fast one is tuned on DS games, and
+  // DSi system software races it (the DSi Sound app hangs on a white screen entering either of its modes).
+  // It costs a DSiWare title 6-8% on an RK3566.
+  if (dsi_mode && !cfg.has("emu.timing") && !std::getenv("DS_TIMING")) ds::set_timing("exact");
+  VLOG("cpu timing: %s\n", ds::timing_name());
   if (cfg.num("emu.host_cores", 0) > 0) ds::set_host_cores(static_cast<ds::u32>(cfg.num("emu.host_cores", 0)));   // DS_HOST_CORES still wins
   VLOG("host: %u cores\n", ds::host_cores());
   // Thread layout (host_cores.h): before any worker starts, so each places itself.
@@ -1793,12 +2183,16 @@ static int run(int argc, char** argv) {
   }
   if (!nds.bios_native) std::fprintf(stderr, "bios: %s, using the built-in FreeBIOS (direct boot only; timing is not Nintendo's)\n", bios9.empty() ? "no dumps given" : "dumps not found");
   if (nds.firmware_synthetic) std::fprintf(stderr, "firmware: %s, using a generated one ([user] in %s)\n", fw.empty() ? "no dump given" : "dump not found", global_ini.c_str());
-  if (boot_firmware && !nds.can_boot_firmware()) {
-    std::fprintf(stderr, "the DS menu needs real dumps: %s%s%s (--bios9/--bios7/--firmware or [paths] in %s)\n",
+  if (nds.firmware_has_boot_copy())
+    std::fprintf(stderr, "firmware: %s is an old hacked dump; its boot code shares Wi-Fi slot 3, which is kept as the dump has it "
+                         "(a game's WFC settings in slot 3 last until the next reset)\n", fw.c_str());
+  // No menu to boot: the game list stands in for it (games start by direct boot, a pick restarts
+  // the process on it), with a notice of what is missing on the other screen.
+  const bool no_firmware = boot_firmware && !nds.can_boot_firmware();
+  if (no_firmware)
+    std::fprintf(stderr, "the DS menu needs real dumps: %s%s%s (--bios9/--bios7/--firmware or [paths] in %s); showing the game list instead\n",
                  nds.bios_native ? "" : "bios9 and bios7", (!nds.bios_native && nds.firmware_synthetic) ? " and " : "",
                  nds.firmware_synthetic ? "firmware" : "", global_ini.c_str());
-    return 2;
-  }
   // FreeBIOS lacks the Blowfish key table and SWI behaviour the launcher
   // hand-off needs, so a title on it wedges instead of refusing cleanly.
   if (dsi_mode && !nds.bios_native) {
@@ -1830,7 +2224,15 @@ static int run(int argc, char** argv) {
     }
     nds.set_dsi(true);
     nds.dsi_hle_launch = true;   // NAND and settings made once the title is in the slot
-    std::fprintf(stderr, rom_shortcut ? "console: DSi, a title from its NAND without the DSi Menu (EXPERIMENTAL)\n" : "console: DSi without a NAND (EXPERIMENTAL)\n");
+    std::fprintf(stderr, rom_shortcut ? "console: DSi, a title from its NAND without the DSi Menu\n" : "console: DSi without a NAND\n");
+  } else if (dsi_card) {
+    // A game card in a DSi's slot: no NAND and no launcher, the card booted directly (NDS::setup_direct_boot_dsi).
+    std::string err;
+    if (!nds.load_dsi_bios(dsi_bios9i, dsi_bios7i, &err)) { std::fprintf(stderr, "dsi bios: %s\n", err.c_str()); return 1; }
+    if (!nds.bios_native_dsi) { std::fprintf(stderr, "dsi bios: %s or %s not found\n", dsi_bios9i.c_str(), dsi_bios7i.c_str()); return 1; }
+    if (!open_dsi_sd()) return 1;
+    nds.set_dsi(true);
+    std::fprintf(stderr, "console: DSi, for a DSi-enhanced game card\n");
   } else if (dsi_mode) {
     std::string err;
     if (!nds.load_dsi_bios(dsi_bios9i, dsi_bios7i, &err)) { std::fprintf(stderr, "dsi bios: %s\n", err.c_str()); return 1; }
@@ -1902,12 +2304,14 @@ static int run(int argc, char** argv) {
     }
     nds.set_dsi(true);
     nds.dsi_nand_boot = true;   // reset() builds the DSi machine, setup_direct_boot() boots the NAND
-    std::fprintf(stderr, "console: DSi (EXPERIMENTAL)\n");
+    std::fprintf(stderr, "console: DSi\n");
   }
   nds.reset();
-  // Sidecar beside the dump, not written into it. None in DSi mode.
-  std::string fw_override = dsi_mode ? std::string() : cfg.str("paths.firmware_override", fw + ".ovr");
-  if (!nds.firmware_synthetic && !fw_override.empty()) {
+  // Sidecar beside the dump, not written into it (override_for above).
+  std::string fw_override = nds.firmware_synthetic ? std::string() : override_for(fw);
+  u64 fw_saved_writes = 0, fw_writes_seen = 0, fw_quiet_since = 0;
+  auto load_fw_settings = [&] {
+    if (nds.firmware_synthetic || fw_override.empty()) return;
     std::string err;
     if (!nds.load_firmware_override(fw_override, err)) {
       if (err != "cannot open") std::fprintf(stderr, "firmware settings: %s: %s\n", fw_override.c_str(), err.c_str());
@@ -1916,7 +2320,32 @@ static int run(int argc, char** argv) {
     } else {
       std::fprintf(stderr, "firmware settings: %s -- warning: %s\n", fw_override.c_str(), err.c_str());
     }
-  }
+    fw_saved_writes = fw_writes_seen = nds.fw_writes;   // what it holds is on disk already
+  };
+  auto save_fw_settings = [&] {
+    if (replay || fw_override.empty() || nds.fw_writes == fw_saved_writes) return;
+    fw_saved_writes = nds.fw_writes;
+    std::string err;
+    if (!nds.save_firmware_override(fw_override, err)) std::fprintf(stderr, "firmware settings: cannot save %s: %s\n", fw_override.c_str(), err.c_str());
+    else VLOG("firmware settings: saved to %s\n", fw_override.c_str());
+  };
+  // The owner's settings between the firmware and a real NAND's TWLCFG, after
+  // the NAND's sidecar is in and before the guest runs. A TWLCFG it rewrites
+  // goes out to `nand_paths` first, then the fingerprints saying so.
+  auto sync_owner = [&](const ds::io::NandPersistPaths& nand_paths) {
+    if (!owner_sync || replay || nds.firmware_synthetic || fw_override.empty() || !nds.dsi_nand.valid() || nds.dsi_nand_synthetic) return;
+    const u64 before = nds.dsi_nand.writes;
+    std::vector<std::string> notes;
+    nds.sync_dsi_owner(notes);
+    for (const std::string& n : notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
+    if (nds.dsi_nand.writes != before) {
+      const ds::io::NandPersistReport r = ds::io::nand_export(nds.dsi_nand, nds.bus.bios7i.get(), nand_paths);
+      for (const std::string& n : r.notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
+    }
+    save_fw_settings();
+  };
+  load_fw_settings();
+  if (dsi_mode && nds.dsi_nand_boot && dsi_nand) sync_owner(ds::io::NandPersistPaths::beside(dsi_nand, cfg.str("paths.saves")));
   VideoSetup vs;
   if (!parse_video(cfg, vs)) return 2;
   // GBA mode has one picture (on the top screen): one screen's layout,
@@ -2033,6 +2462,7 @@ sdl_ready:
   // $XDG_CACHE_HOME/dsperate or ~/.cache/dsperate (never /tmp, RAM on a
   // handheld). The zip cache's sweep only touches unpacked games, so it
   // stays until --clear-cache.
+  std::string cache_dir;   // also holds the ROM read-ahead records (rom_reads/)
   {
     std::string dir = cfg.str("paths.cache", "");
     if (dir.empty()) {
@@ -2045,6 +2475,7 @@ sdl_ready:
       const std::string file = dir + "/vk_pipelines.bin";
       if (clear_cache && std::remove(file.c_str()) == 0) std::fprintf(stderr, "cache: cleared the Vulkan pipeline cache\n");
       ds::gpu::vk::Device::set_pipeline_cache_file(file);
+      cache_dir = dir;
     }
   }
   if (!open_displays(vs, display, display2)) { SDL_Quit(); return 1; }
@@ -2079,18 +2510,8 @@ sdl_ready:
   auto open_hires_now = [&] {
     if (vs.hires3d > 1 && !nds.gba_mode() && !gl_frames.hires()) gl_frames.open_hires(nds, display, vs.hires3d, hires_fallback);
   };
-  // video.gpu3d (DS_GPU3D=1 overrides): the 3D layer on the GPU (Renderer3D::set_gpu).
-  // After the displays: the Vulkan device opens the DRM node, and under direct
-  // KMS the display must take master first.
-  {
-    const char* g = std::getenv("DS_GPU3D");
-    const bool want = g ? std::atoi(g) != 0 : cfg.flag("video.gpu3d", false);
-    apply_aa(nds, cfg.str("video.aa", "false"));   // before the raster starts: its MSAA is fixed at creation
-    // So is the edge cut: an enhanced launch builds the cut's raster once,
-    // not the MSAA one and then the cut on the first frame.
-    if (want) nds.gpu.set_edge_export(edge_cut_wanted(nds, display, display2, dual_window, true));
-    if (want) { std::string why; if (!nds.gpu3d.renderer().set_gpu(true, &why)) std::fprintf(stderr, "gpu3d: unavailable (%s), drawing on the CPU\n", why.c_str()); else std::fprintf(stderr, "gpu3d: on (%s)\n", nds.gpu3d.renderer().gpu_api()); }
-  }
+  std::string gpu3d_refused;   // set where video.gpu3d is on and no raster starts: told on screen once the frame loop runs
+  ds::u32 gpu3d_scale2_asked = 2;   // the scale last given to the raster, half units (it takes it at its next frame: Renderer3D::gpu_scale2() is the one in use)
   // Let fullscreen windows take their final size before the ROM loads (see
   // Display::settle_step); bounded, in case no configure comes.
   {
@@ -2113,10 +2534,23 @@ sdl_ready:
   };
   apply_visibility();
 
+  // audio.jack: the headphone jack moves the sound between two ALSA PCMs, "speaker" and "headphones", which OSperate
+  // defines (on the RG DS Plus they are two sound cards, so the stream itself has to move; no sound server does it
+  // there). auto: only under the supervisor; elsewhere the system's own sound server follows the jack.
+  ds::sdl::HeadphoneJack headphone_jack;
+  const std::string jack_mode = cfg.str("audio.jack", "auto");
+  const char* jack_driver = SDL_GetCurrentAudioDriver();
+  const bool jack_live = audio_on && (jack_mode == "on" || (jack_mode == "auto" && g_supervised)) && jack_driver &&
+                         std::strcmp(jack_driver, "alsa") == 0 && headphone_jack.open();
+  const auto jack_pcm = [&] { return std::string(headphone_jack.plugged() ? "headphones" : "speaker"); };
+  if (jack_live) setenv("AUDIODEV", jack_pcm().c_str(), 1);
   ds::sdl::Audio audio;
   if (audio_on) audio.open(cfg.flag("audio.native_rate", true));
   mark("audio open");
   audio.set_volume(cfg.num("audio.volume", 100));
+  // audio.hw_filter: the output stage in the frontend, the 10 bits in the core (the DS's alone; Spu::set_ten_bit).
+  const auto apply_hw_audio = [&](bool on) { audio.set_hw_filter(on); nds.spu.set_ten_bit(on); };
+  apply_hw_audio(cfg.flag("audio.hw_filter", false));
   // buffer_size (ms) supersedes latency_frames; the old key is still read
   // when buffer_size is unset.
   auto apply_audio_buffer = [&audio](const std::string& v) {
@@ -2152,7 +2586,11 @@ sdl_ready:
   }
   nds.rom_cache_dir = cfg.str("paths.cache", "");
   nds.rom_cache_max_bytes = static_cast<u64>(std::max(0, cfg.num("cart.cache_mb", 2048))) << 20;
-  const bool cache_session = cfg.str("cart.cache", "keep") == "session";
+  // off (and its old name, session): nothing kept. Unpacked into memory when
+  // it fits, else to the cache and deleted when the game closes.
+  const std::string cache_mode = cfg.str("cart.cache", "keep");
+  const bool cache_session = cache_mode == "off" || cache_mode == "session";
+  nds.rom_unzip_in_memory = cache_session;
   // Every unpacked image goes except the one this launch is about to use.
   if (clear_cache) {
     std::string keep;
@@ -2171,7 +2609,7 @@ sdl_ready:
     const bool at_source = display.effects_at_source();
     for (int i = 0; i < 2; ++i) {
       if (!scaled) { nds.gpu.set_scale_target(i, ds::gpu::Gpu::ScaleTarget{}); continue; }
-      ds::gpu::Gpu::ScaleTarget st = plain
+      ds::gpu::Gpu::ScaleTarget st = plain || target[i].plain   // the menu's text pages, or the smaller screen under video.small_screen_fx off
           ? ds::gpu::Gpu::ScaleTarget{target[i].px, target[i].pitch, target[i].h, target[i].xrun_plain}
           : ds::gpu::Gpu::ScaleTarget{target[i].px, target[i].pitch, target[i].h, target[i].xrun, at_source || !target[i].grid ? 256u : grid, display.chunky_on(i) ? chunky : static_cast<u8>(0), chunky_thresh,
                                       at_source ? static_cast<u8>(0) : seam_blend, target[i].seam_w,
@@ -2196,6 +2634,7 @@ sdl_ready:
   auto draw_overlay_frame = [&](const std::function<void(const ds::sdl::Canvas&)>& paint) {
     const int menu_screen = dual_window ? 0 : display.current_layout().primary;
     const u32* fb[2];
+    nds.gpu.resolve_split3d();
     for (int i = 0; i < 2; ++i) {
       std::memcpy(menu_fb[i].data(), nds.gpu.framebuffer(i), menu_fb[i].size() * 4);
       ds::sdl::dim_framebuffer(menu_fb[i].data(), static_cast<u32>(menu_fb[i].size()));
@@ -2237,11 +2676,81 @@ sdl_ready:
   auto draw_notice_frame = [&](const std::string& title, const char* line2, const char* line3) {
     draw_overlay_frame([&](const ds::sdl::Canvas& c) { ds::sdl::draw_notice(c, title.c_str(), line2, line3); });
   };
+  // The Vulkan raster's shaders for (aa, scale), compiled ahead of the raster's own start or rebuild
+  // (Raster3D::warm) on a worker, with a notice if it takes more than a moment: the first time a setting is used
+  // it is seconds on the Mali-G52, and a frozen picture with no word looked like a hang. `page`: the display is
+  // already in page mode (the pause menu is up).
+  // `scale2` (half units) and the kinds of raster under it: the raster runs no finer than the largest view shows
+  // and at 1x where the windows cannot merge its image (gpu3d_scale2_now), so a 4x setting meets 2x on a change
+  // of layout. Without MSAA those are other pipelines (from 2.5x it draws straight into the record; 1.5x and 2x
+  // keep a 1x record pass; 1x neither), a second or more on the G52 the first time; with it, or already built,
+  // each is a few milliseconds.
+  auto warm_gpu3d = [&](bool aa, ds::u32 scale2, bool page) {
+    const ds::sdl::OffRealtime off_rt;   // the worker inherits it
+    std::atomic<bool> done{false};
+    std::thread worker([&] {
+      ds::gpu::Raster3D::warm(aa, scale2);
+      if (scale2 >= 5) ds::gpu::Raster3D::warm(aa, 4);
+      if (scale2 >= 3) ds::gpu::Raster3D::warm(aa, 2);
+      done = true;
+    });
+    const Uint32 start = SDL_GetTicks();
+    Uint32 last_step = start;
+    int dots = 0;
+    bool shown = false;
+    while (!done) {
+      SDL_PumpEvents();
+      const Uint32 now = SDL_GetTicks();
+      if (now - start < 300) { SDL_Delay(10); continue; }   // a setting compiled before never shows it
+      if (!shown && !page) display.set_page(true);
+      shown = true;
+      if (now - last_step >= 250) { dots = (dots + 1) % 4; last_step = now; }
+      const std::string line2 = tr("COMPILING SHADERS") + std::string(static_cast<size_t>(dots), '.');
+      draw_notice_frame("GPU 3D", line2.c_str(), tr("FIRST TIME ONLY"));
+      SDL_Delay(50);
+    }
+    worker.join();
+    if (shown && !page) display.set_page(false);
+  };
+  // video.gpu3d (DS_GPU3D=1 overrides): the 3D layer on the GPU (Renderer3D::set_gpu).
+  // After the displays: the Vulkan device opens the DRM node, and under direct
+  // KMS the display must take master first. And once a notice can be drawn.
+  {
+    const char* g = std::getenv("DS_GPU3D");
+    const bool want = g ? std::atoi(g) != 0 : cfg.flag("video.gpu3d", false);
+    apply_aa(nds, cfg.str("video.aa", "false"));   // before the raster starts: its MSAA is fixed at creation
+    gpu3d_scale2_asked = gpu3d_scale2_now(scale2_of(cfg.real("video.gpu3d_scale", 1.0)), display, display2, dual_window);
+    nds.gpu3d.renderer().set_gpu_scale2(gpu3d_scale2_asked);   // and its scale
+    if (want) warm_gpu3d(nds.gpu3d.renderer().aa(), std::max(gpu3d_scale2_asked, scale2_of(cfg.real("video.gpu3d_scale", 1.0))), false);   // a first launch compiles its shaders: said on screen
+    if (want) { std::string why; if (!nds.gpu3d.renderer().set_gpu(true, &why)) { std::fprintf(stderr, "gpu3d: unavailable (%s), drawing on the CPU\n", why.c_str()); gpu3d_refused = why.empty() ? "?" : why; } else std::fprintf(stderr, "gpu3d: on (%s)\n", nds.gpu3d.renderer().gpu_api()); }
+  }
+  bool rom_cancelled = false;   // the last load_rom_notice was stopped with B
   // Loads a ROM with an "unpacking" notice if it takes more than a moment.
   // Load runs on a worker; this thread pumps events (B/quit cancels) and
   // redraws the notice. Dots advance only on extraction progress.
-  bool rom_cancelled = false;   // the last load_rom_notice was stopped with B
+  // ROM read-ahead (rom_ahead.h): the record of the game in the slot is written when it
+  // leaves and at exit; cart.read_ahead = false (or DS_ROM_AHEAD=0) keeps recording but
+  // reads nothing ahead, as does a preloaded ROM, which has it all already.
+  constexpr ds::u64 kRomAheadCap = 96ull << 20;
+  ds::sdl::RomReadAhead rom_ahead;
+  std::string rom_ahead_file;
+  auto save_rom_record = [&] {
+    if (nds.cart && !rom_ahead_file.empty()) ds::sdl::RomReadAhead::save(nds.cart->source(), rom_ahead_file, kRomAheadCap);
+  };
+  auto start_rom_ahead = [&](const std::string& path) {
+    rom_ahead_file.clear();
+    if (cache_dir.empty() || !nds.cart || nds.cart->source().file_path().empty()) return;
+    const std::string dir = cache_dir + "/rom_reads";
+    ::mkdir(dir.c_str(), 0755);
+    rom_ahead_file = dir + "/" + rom_stem(base_name(path)) + ".txt";
+    const char* e = std::getenv("DS_ROM_AHEAD");
+    if (e ? e[0] == '0' : !cfg.flag("cart.read_ahead", true)) return;
+    if (ds::cart::RomSource::preload() == ds::cart::RomSource::Preload::On) return;
+    rom_ahead.start(nds.cart->source(), ds::sdl::RomReadAhead::load(rom_ahead_file), kRomAheadCap);
+  };
   auto load_rom_notice = [&](const std::string& path) -> bool {
+    save_rom_record();
+    rom_ahead.stop();
     const ds::sdl::OffRealtime off_rt;   // the worker inherits it
     std::atomic<bool> cancel{false}, done{false};
     std::atomic<u64> progress{0};
@@ -2281,6 +2790,7 @@ sdl_ready:
     nds.rom_cancel = nullptr; nds.rom_progress = nullptr; nds.rom_progress_user = nullptr;
     rom_cancelled = !ok && cancel;
     if (rom_cancelled) VLOG("unpacking cancelled\n");
+    if (ok) start_rom_ahead(path);
     return ok;
   };
   // A game that cannot start says why on the panel, not only in the log, and
@@ -2334,7 +2844,12 @@ sdl_ready:
   };
   // From the ROM to the starting state: still off the real-time class (startup_off_rt
   // above). Inflating a big zipped ROM alone can outlast RLIMIT_RTTIME.
-  if (!bios_error.empty()) {
+  // A bad dump stops a game named on the command line. Not the game list standing in for the menu
+  // (its notice names the dump), nor a game picked there (DSPERATE_PICKED, set for the restart):
+  // those go on with the stand-ins, as with no dump at all.
+  const bool picked_from_list = std::getenv("DSPERATE_PICKED") != nullptr;
+  unsetenv("DSPERATE_PICKED");
+  if (!bios_error.empty() && !no_firmware && !picked_from_list) {
     start_failed(rom_path, bios_error.find("firmware") != std::string::npos ? tr("FIRMWARE IS BAD") : tr("DS BIOS IS BAD"));
     return quit_early(1);
   }
@@ -2366,7 +2881,9 @@ sdl_ready:
       std::fprintf(stderr, "dsi: font %s not found; using DSperate's own\n", nds.dsi_font_path.c_str());
       nds.dsi_font_path.clear();
     }
-    if (!nds.prepare_dsi_hle(user, &err, &made)) { std::fprintf(stderr, "dsi: %s\n", err.c_str()); return false; }
+    ds::bios::UserSettings owner = user;   // [user]; a real firmware's own settings when the two are one owner
+    if (owner_sync && !nds.firmware_synthetic) nds.read_user_settings(owner);
+    if (!nds.prepare_dsi_hle(owner, &err, &made)) { std::fprintf(stderr, "dsi: %s\n", err.c_str()); return false; }
     for (const std::string& m : made) std::fprintf(stderr, "dsi: %s\n", m.c_str());
     return true;
   };
@@ -2393,13 +2910,15 @@ sdl_ready:
   Session session;
   session.open(nds, cfg, rom_path, save_arg);
 
-  cfg.set("video.aa", aa_enhanced(cfg.str("video.aa", "false")) ? "enhanced" : aa_on(cfg.str("video.aa", "false")) ? "true" : "false");
+  cfg.set("video.aa", aa_on(cfg.str("video.aa", "false")) ? "true" : "false");
   apply_aa(nds, cfg.str("video.aa", "false"));
   apply_colour(nds, cfg.str("video.colour", "off"));
   if (!nds.gba_mode() && (!boot_firmware || nds.dsi)) nds.setup_direct_boot();   // on a DSi this is the NAND boot
   if (nds.dsi && dsi_title_lo && !dsi_menu) nds.dsi_autoload(dsi_title_lo);
   // Off in the core by default for reproducibility. Not under --replay: a
   // game reading the date would replay differently each time.
+  // The console's own clock: where its settings last set it, as an offset from the host's (emu.rtc_offset, seconds).
+  if (!replay) nds.io.set_rtc_offset(std::strtoll(cfg.str("emu.rtc_offset", "0").c_str(), nullptr, 10));
   if (!replay || rtc_host) nds.io.start_rtc_clock();
   else VLOG("rtc: frozen for the replay\n");
   if (replay && rtc_host) std::fprintf(stderr, "rtc: --rtc-host over a replay; this run is not reproducible\n");
@@ -2418,19 +2937,140 @@ sdl_ready:
   const bool slot2_fixed = record || replay;
   // What slot 2 holds this session: the GBA game at `gba` (empty: none),
   // else the Rumble Pak when slot2.rumble wants one. Replaces what was there.
+  ds::sdl::MotionSource motion;
+  apply_camera_image(nds, cfg);   // whatever the console is now: a later launch may be a DSi
   auto rumble_wanted = [&] {
     const std::string r = cfg.str("slot2.rumble", "auto");
     return r == "on" || (r == "auto" && !slot2_fixed && input.has_rumble());
+  };
+  // A prompt before the game starts: `rows` to pick from, then a "don't ask
+  // again" toggle. A picks; B (and a quit) gives `on_back` with nothing kept.
+  auto run_picker = [&](const char* title, const char* note, const std::vector<std::string>& rows, int sel,
+                        const char* remember_label, const char* hint, int on_back, bool& remember) -> int {
+    const int toggle = static_cast<int>(rows.size());
+    std::vector<std::string> shown = rows;
+    bool moving = false;
+    int picked = -1;
+    remember = false;
+    Uint32 moved_at = SDL_GetTicks(), drawn_at = 0;
+    input.set_menu_open(true);
+    display.set_page(true);
+    for (bool dirty = true; picked < 0;) {
+      SDL_Event e;
+      while (SDL_PollEvent(&e)) input.handle(e, display, dual_window ? &display2 : nullptr);
+      if (input.quit() || g_signalled) { picked = on_back; remember = false; break; }
+      using B = ds::io::Io::Button;
+      const u32 p = input.take_menu_presses();
+      const auto pressed = [&](u32 b) { return ((p >> b) & 1) != 0; };
+      if (pressed(B::BTN_UP) || pressed(B::BTN_DOWN)) {
+        sel = (sel + (pressed(B::BTN_UP) ? toggle : 1)) % (toggle + 1);
+        moved_at = SDL_GetTicks();
+        dirty = true;
+      }
+      if (pressed(B::BTN_A)) {
+        if (sel == toggle) { remember = !remember; dirty = true; }
+        else picked = sel;
+      }
+      if (pressed(B::BTN_B)) { picked = on_back; remember = false; }
+      // Redrawn now and then even unchanged: right after startup a Wayland
+      // window can drop the first frames committed before it is configured.
+      if ((dirty || moving || SDL_GetTicks() - drawn_at >= 200) && picked < 0) {
+        dirty = false;
+        drawn_at = SDL_GetTicks();
+        draw_overlay_frame([&](const ds::sdl::Canvas& c) {
+          moving = ds::sdl::draw_picker(c, title, note, shown, sel, remember, remember_label, hint, SDL_GetTicks() - moved_at);
+        });
+        display.flush();
+        if (dual_window) display2.flush();
+      }
+      SDL_Delay(moving ? 30 : 10);
+    }
+    (void)input.take_actions();   // a hotkey pressed over the prompt is not for the game
+    input.set_menu_open(false);
+    display.set_page(false);
+    return picked;
+  };
+  // Keeps `key` = `value` in the game's own file ("don't ask again").
+  auto remember_for_game = [&](const char* key, const std::string& value) {
+    cfg.set(key, value);
+    if (session.game_ini.empty()) return;
+    if (!ds::sdl::Config::store(session.game_ini, key, value)) std::fprintf(stderr, "settings: cannot write %s\n", session.game_ini.c_str());
+    else VLOG("settings: %s = %s kept for this game in %s\n", key, value.c_str(), session.game_ini.c_str());
+  };
+  // Which save file a game uses (save_file.h). `stems`: the saves folder's
+  // <name> first, then the one beside the ROM. `key` forces a kind; under auto
+  // the one file there is is used, several are offered (under --record or
+  // --replay, the first of `kinds` found, so a run starts the same way).
+  auto choose_save_file = [&](const char* key, const std::vector<ds::sdl::SaveKind>& kinds, const std::vector<std::string>& stems,
+                              const char* what) -> std::string {
+    using ds::sdl::SaveKind;
+    const std::string setting = cfg.str(key, "auto");
+    const std::vector<ds::sdl::SaveFile> found = ds::sdl::find_saves(stems, kinds);
+    SaveKind forced;
+    if (ds::sdl::parse_save_kind(setting, forced) && std::find(kinds.begin(), kinds.end(), forced) != kinds.end()) {
+      for (const ds::sdl::SaveFile& f : found)
+        if (f.kind == forced) return f.path;
+      const std::string made = stems[0] + ds::sdl::save_ext(forced);
+      VLOG("%s: %s = %s and there is none yet; the first save makes %s\n", what, key, setting.c_str(), made.c_str());
+      return made;
+    }
+    if (setting != "auto") std::fprintf(stderr, "%s: %s = %s is not one of auto | %s; auto\n", what, key, setting.c_str(), kinds.size() == 3 ? "sav | dsv | srm" : "sav | srm");
+    if (found.empty()) return stems[0] + ".sav";
+    if (found.size() == 1) return found[0].path;
+    if (slot2_fixed) {
+      std::fprintf(stderr, "%s: several save files; %s for the recording or replay\n", what, found[0].path.c_str());
+      return found[0].path;
+    }
+    const int def = ds::sdl::newest_save(found);
+    std::vector<std::string> rows;
+    for (const ds::sdl::SaveFile& f : found) {
+      const char* tag = f.kind == SaveKind::Dsv ? tr("DRASTIC") : f.kind == SaveKind::Srm ? tr("RETROARCH") : tr("RAW");
+      std::string ext = ds::sdl::save_ext(f.kind);
+      for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      char when[32] = "";
+      const std::time_t t = static_cast<std::time_t>(f.mtime);
+      if (const std::tm* tm = std::localtime(&t)) std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", tm);
+      const uint64_t kb = (f.bytes + 1023) / 1024;
+      std::string row = std::string(tag) + " (" + ext + ")  " + when + "  " + std::to_string(kb) + " KB";
+      if (f.blank) row += std::string("  ") + tr("BLANK");
+      if (f.compressed) row += std::string("  ") + tr("COMPRESSED");
+      if (f.beside_rom) row += std::string("  ") + tr("BESIDE THE ROM");
+      rows.push_back(row);
+    }
+    bool remember = false;
+    const int picked = run_picker(tr("SAVE FILE"), tr("THIS GAME HAS MORE THAN ONE SAVE"), rows, def, tr("DON'T ASK AGAIN FOR THIS GAME"),
+                                  tr("A USE THIS SAVE   B THE NEWEST"), def, remember);
+    const ds::sdl::SaveFile& f = found[static_cast<size_t>(picked)];
+    std::fprintf(stderr, "%s: using %s; the other save files are left alone\n", what, f.path.c_str());
+    if (remember) remember_for_game(key, ds::sdl::save_kind_name(f.kind));
+    return f.path;
+  };
+  auto choose_cart_save = [&]() -> std::string {
+    if (session.sav_pinned || !nds.cart) return session.sav;
+    using ds::sdl::SaveKind;
+    return choose_save_file("emu.save_file", {SaveKind::Sav, SaveKind::Dsv, SaveKind::Srm},
+                            {strip_ext(save_path(session.rom_path, cfg.str("paths.saves"))), rom_stem(session.rom_path)}, "save");
   };
   auto fill_slot2 = [&](const std::string& gba) {
     nds.slot2.reset();
     session.gba_sav.clear();
     input.set_guitar_grip(false);
+    motion.close();
+    input.set_motion_stick("");
     if (nds.dsi || !nds.cart) return;
     if (!gba.empty()) {
-      const std::string sav = gba_save_path(gba, cfg);
+      using ds::sdl::SaveKind;
+      std::string sav = choose_save_file("slot2.gba_save_file", {SaveKind::Sav, SaveKind::Srm},
+                                         {strip_ext(gba_save_path(gba, cfg)), rom_stem(gba)}, "slot2");
+      std::vector<u8> save;
       std::string err;
-      if (std::unique_ptr<ds::slot2::GameCart> g = ds::slot2::load_game(gba, sav, err)) {
+      if (ds::sdl::read_save_file(sav, save, err) == ds::sdl::ReadResult::Error) {
+        // Not written to either: the game's first save would replace one nobody has seen.
+        std::fprintf(stderr, "slot2: %s; the GBA game runs without its save, and nothing is written\n", err.c_str());
+        sav.clear();
+        save.clear();
+      }
+      if (std::unique_ptr<ds::slot2::GameCart> g = ds::slot2::load_game_with_save(gba, std::move(save), err)) {
         g->set_light_level(cfg.num("slot2.solar", 5));
         std::fprintf(stderr, "slot2: %s [%s], save %s%s\n", rom_stem(base_name(gba)).c_str(), g->game_code(),
                      ds::slot2::save_type_name(g->save_type()), g->solar_sensor() ? ", solar sensor" : "");
@@ -2446,6 +3086,20 @@ sdl_ready:
       nds.slot2 = std::make_unique<ds::slot2::GuitarGrip>();
       input.set_guitar_grip(true);
       VLOG("slot2: Guitar Grip\n");
+      return;
+    }
+    // A motion accessory: asked for, or the one game that will not start without its pack.
+    const std::string mo = cfg.str("slot2.motion", "auto");
+    const bool mo_auto = mo == "auto" && !slot2_fixed && ds::slot2::uses_motion_pack(nds.cart->header().game_code);
+    if (mo == "retail" || mo == "homebrew" || mo_auto) {
+      using MP = ds::slot2::MotionPak;
+      nds.slot2 = std::make_unique<MP>(mo == "homebrew" ? MP::Model::Homebrew : MP::Model::Retail);
+      motion.open(cfg.str("slot2.motion_source", "auto"), cfg.str("slot2.motion_matrix", ""), input.pad_has_motion());
+      // Tilted by a stick, that stick is the accessory's: on a handheld with one stick it is the pen's otherwise.
+      const std::string stick = cfg.str("slot2.motion_stick", "right") == "left" ? "left" : "right";
+      if (motion.kind() == ds::sdl::MotionSource::Kind::Stick) input.set_motion_stick(stick);
+      std::fprintf(stderr, "slot2: %s, tilt from %s\n", mo == "homebrew" ? "DS Motion Card" : "DS Motion Pack",
+                   motion.kind() == ds::sdl::MotionSource::Kind::Stick ? ("the " + stick + " stick").c_str() : motion.name().c_str());
       return;
     }
     if (rumble_wanted()) {
@@ -2467,61 +3121,22 @@ sdl_ready:
       if (offers[i].path == fixed) sel = static_cast<int>(i);
     }
     rows.push_back(rumble_wanted() ? tr("NO GBA GAME (RUMBLE PAK)") : tr("NO GBA GAME"));
-    const int none = static_cast<int>(rows.size()) - 1, toggle = none + 1;
+    const int none = static_cast<int>(rows.size()) - 1;
     if (cfg.str("slot2.gba") == "none") sel = none;
-    bool remember = false, moving = false;
-    int picked = -1;
-    Uint32 moved_at = SDL_GetTicks(), drawn_at = 0;
-    input.set_menu_open(true);
-    display.set_page(true);
-    for (bool dirty = true; picked < 0;) {
-      SDL_Event e;
-      while (SDL_PollEvent(&e)) input.handle(e, display, dual_window ? &display2 : nullptr);
-      if (input.quit() || g_signalled) { picked = none; break; }
-      using B = ds::io::Io::Button;
-      const u32 p = input.take_menu_presses();
-      const auto pressed = [&](u32 b) { return ((p >> b) & 1) != 0; };
-      if (pressed(B::BTN_UP) || pressed(B::BTN_DOWN)) {
-        sel = (sel + (pressed(B::BTN_UP) ? toggle : 1)) % (toggle + 1);
-        moved_at = SDL_GetTicks();
-        dirty = true;
-      }
-      if (pressed(B::BTN_A)) {
-        if (sel == toggle) { remember = !remember; dirty = true; }
-        else picked = sel;
-      }
-      if (pressed(B::BTN_B)) { picked = none; remember = false; }   // B: nothing this time, nothing kept
-      // Redrawn now and then even unchanged: right after startup a Wayland
-      // window can drop the first frames committed before it is configured.
-      if ((dirty || moving || SDL_GetTicks() - drawn_at >= 200) && picked < 0) {
-        dirty = false;
-        drawn_at = SDL_GetTicks();
-        draw_overlay_frame([&](const ds::sdl::Canvas& c) {
-          moving = ds::sdl::draw_picker(c, tr("GBA CARTRIDGE"), tr("THIS GAME SUPPORTS THESE"), rows, sel, remember, tr("DON'T ASK AGAIN FOR THIS GAME"),
-                                        tr("A INSERT   B NO GBA GAME"), SDL_GetTicks() - moved_at);
-        });
-        display.flush();
-        if (dual_window) display2.flush();
-      }
-      SDL_Delay(moving ? 30 : 10);
-    }
-    (void)input.take_actions();   // a hotkey pressed over the prompt is not for the game
-    input.set_menu_open(false);
-    display.set_page(false);
+    bool remember = false;
+    const int picked = run_picker(tr("GBA CARTRIDGE"), tr("THIS GAME SUPPORTS THESE"), rows, sel, tr("DON'T ASK AGAIN FOR THIS GAME"),
+                                  tr("A INSERT   B NO GBA GAME"), none, remember);
     const std::string path = picked < none ? offers[static_cast<size_t>(picked)].path : std::string();
     if (remember && !session.game_ini.empty()) {
-      const std::string v = path.empty() ? "none" : gba_setting(path, cfg);
-      for (const auto& [k, val] : {std::pair<const char*, std::string>{"slot2.ask", "false"}, {"slot2.gba", v}}) {
-        cfg.set(k, val);
-        if (!ds::sdl::Config::store(session.game_ini, k, val)) std::fprintf(stderr, "settings: cannot write %s\n", session.game_ini.c_str());
-      }
-      VLOG("slot2: remembered %s for this game in %s\n", v.c_str(), session.game_ini.c_str());
+      remember_for_game("slot2.ask", "false");
+      remember_for_game("slot2.gba", path.empty() ? "none" : gba_setting(path, cfg));
     }
     return path;
   };
   fill_slot2(choose_slot2());
+  session.sav = choose_cart_save();
   // A replay must start from the same battery save every time, so it's loaded read-only.
-  load_save(nds, session.sav);
+  if (!load_save(nds, session.sav)) { start_failed(rom_path, tr("SAVE CANNOT BE READ")); return quit_early(1); }
   const bool save_readonly = replay != nullptr;
   if (save_readonly) VLOG("save: read-only for the replay\n");
 
@@ -2532,7 +3147,8 @@ sdl_ready:
     if (!log.open_read(replay)) { std::fprintf(stderr, "cannot read %s\n", replay); return quit_early(1); }
     VLOG("replay: %u frames from %s\n", log.frames(), replay);
   }
-  // After the battery save (state's SRAM wins) and after the replay log
+  // After the battery save (the game goes on from the state's save memory;
+  // the file is left alone until the game writes) and after the replay log
   // opens (can wind forward to the state's frame). Skipped under
   // replay/recording, since the log runs inputs from boot.
   const std::string autoload = load_state || log.reading() || log.writing()
@@ -2555,18 +3171,153 @@ sdl_ready:
     }
   }
   startup_off_rt.reset();
+  // DS_GPU_KWORKERS=N: the kernel's GPU job kworkers at SCHED_FIFO N while the game runs (host_hold.h).
+  ds::sdl::GpuJobWorkers gpu_kworkers;
+  if (const char* e = std::getenv("DS_GPU_KWORKERS"); e && std::atoi(e) > 0) std::fprintf(stderr, "gpu kworkers: %d raised to SCHED_FIFO %d\n", gpu_kworkers.start(std::atoi(e)), std::atoi(e));
   ds::sdl::Lid lid;
   if (!replay) lid.open();
-  std::vector<s16> mic, mic_raw, mic_queue;
+  // The host's battery, read every 2 s (sysfs; cheap). Never under --record/--replay: the guest would
+  // see a level the replay cannot reproduce.
+  ds::sdl::HostBattery host_battery;
+  const bool battery_live = !replay && !record && cfg.flag("emu.host_battery", true) && host_battery.open();
+  if (battery_live) VLOG("battery: %s\n", host_battery.name().c_str());
+  u32 battery_wait = 0;   // frames to the next read
+  // The panels' backlights follow the console's: its level (emu.brightness, 1-5, the DSi Menu's button and the
+  // settings row moving it together) and each screen's on/off. emu.host_backlight: auto runs them only under
+  // OSperate's supervisor, where nothing else does; elsewhere the system's own brightness is left alone.
+  ds::sdl::HostBacklight host_backlight;
+  // The power LED is the console's: green, red blinking once its battery reads low (emu.host_leds).
+  ds::sdl::HostLeds host_leds;
+  const std::string leds_mode = cfg.str("emu.host_leds", "auto");
+  const bool leds_live = !replay && !record && (leds_mode == "on" || (leds_mode == "auto" && g_supervised)) && host_leds.open();
+  const std::string backlight_mode = cfg.str("emu.host_backlight", "auto");
+  const bool backlight_live = !replay && !record && (backlight_mode == "on" || (backlight_mode == "auto" && g_supervised)) &&
+                              host_backlight.open();
+  int bl_level = std::clamp(cfg.num("emu.brightness", 4), 1, 5);
+  // Which backlight lights which screen: KMS numbers the panels as the backlights are ordered (display 0 is DSI-1),
+  // sway the other way (see vs.upper_display). One panel showing both screens is dark only when both are.
+  int bl_index[2] = {0, 0};   // upper, lower
+  if (backlight_live && dual_window && host_backlight.count() >= 2) {
+    const char* vd = SDL_GetCurrentVideoDriver();
+    const bool kms = vd && !std::strcmp(vd, "KMSDRM");
+    const auto index_of = [&](int d) { return kms ? d : host_backlight.count() - 1 - d; };
+    bl_index[0] = index_of(vs.upper_display);
+    bl_index[1] = index_of(vs.lower_display);
+  }
+  if (backlight_live) {
+    host_backlight.restore_level = !g_supervised;   // under ROCKNIX, the system's level comes back on quitting
+    host_backlight.set_level(bl_level);
+    nds.io.set_backlight_level(bl_level);
+  }
+  // Under the supervisor the volume keys are the console's. On a DSi they press its own keys, and its level (BPTWL
+  // 0x40, which it keeps through resets) is what plays; on a DS they walk the same 32 steps. audio.console_volume
+  // carries the level from run to run, and from the DSi Menu to a DS game started from it.
+  ds::sdl::VolumeKeys volume_keys;
+  const bool volume_live = g_supervised && !replay && !record;
+  if (volume_live) volume_keys.open();
+  int console_volume = std::clamp(cfg.num("audio.console_volume", 20), 0, 31);
+  int volume_applied = -1;
+  u64 volume_store_at = 0;   // written to the config once the keys have been still a second
+  if (volume_live) nds.io.set_dsi_volume(console_volume);
+  const auto update_volume = [&] {
+    if (!volume_live) return;
+    const u64 now = SDL_GetTicks64();
+    for (int steps = volume_keys.poll(now); steps; steps += steps > 0 ? -1 : 1) {
+      if (nds.dsi) nds.io.dsi_volume_button(steps > 0);
+      else console_volume = ds::io::Io::volume_step(console_volume, steps > 0);
+    }
+    if (nds.dsi) console_volume = nds.io.dsi_volume();
+    if (console_volume == volume_applied) {
+      if (volume_store_at && now >= volume_store_at) {
+        volume_store_at = 0;
+        cfg.set("audio.console_volume", std::to_string(console_volume));
+        if (!ds::sdl::Config::store(global_ini, "audio.console_volume", std::to_string(console_volume)))
+          std::fprintf(stderr, "settings: cannot write %s\n", global_ini.c_str());
+      }
+      return;
+    }
+    if (volume_applied >= 0) volume_store_at = now + 1000;
+    volume_applied = console_volume;
+    audio.set_gain_q16(ds::sdl::console_gain_q16(console_volume));
+    VLOG("volume: %d of 31\n", console_volume);
+  };
+  update_volume();
+  const auto update_jack = [&] {
+    if (!jack_live || !headphone_jack.poll(SDL_GetTicks64())) return;
+    VLOG("audio: headphones %s\n", headphone_jack.plugged() ? "in" : "out");
+    audio.reopen(jack_pcm());
+  };
+  // The console setting its own clock (the firmware's settings, a DSi's System Settings) is kept: as the offset
+  // from the host's clock, or under OSperate's supervisor (emu.rtc_system_clock = auto) by moving the handheld's own
+  // clock and hardware RTC, the offset going back to 0. Once a frame; never for a replay or a recording.
+  const std::string rtc_system_mode = cfg.str("emu.rtc_system_clock", "auto");
+  const bool rtc_system = rtc_system_mode == "true" || (rtc_system_mode == "auto" && g_supervised);
+  u32 rtc_sets_seen = nds.io.rtc_sets();
+  const auto update_clock = [&] {
+    if (replay || record || nds.io.rtc_sets() == rtc_sets_seen) return;
+    rtc_sets_seen = nds.io.rtc_sets();
+    s64 offset = nds.io.rtc_offset_now();
+    if (rtc_system && offset != 0) {
+      std::string err;
+      if (ds::sdl::shift_system_clock(offset, err)) {
+        std::fprintf(stderr, "clock: the console set the handheld's clock (%+lld s)\n", static_cast<long long>(offset));
+        offset = 0;
+      } else {
+        std::fprintf(stderr, "clock: %s; kept as an offset\n", err.c_str());
+      }
+    }
+    nds.io.set_rtc_offset(offset);
+    VLOG("clock: offset %lld s\n", static_cast<long long>(offset));
+    cfg.set("emu.rtc_offset", std::to_string(offset));
+    if (!ds::sdl::Config::store(global_ini, "emu.rtc_offset", std::to_string(offset)))
+      std::fprintf(stderr, "settings: cannot write %s\n", global_ini.c_str());
+  };
+  auto bl_seen = nds.io.backlight();   // only the console's changes count: a reset's registers are not a setting
+  int bl_off_frames[2] = {0, 0};
+  // Once a frame, and behind the paused menu. A screen goes dark once the console has kept it off for half a second
+  // (the DS firmware blinks both at boot); every screen is lit while a menu is up.
+  const auto update_backlight = [&](bool menu_up) {
+    if (!backlight_live) return;
+    const auto g = nds.io.backlight();
+    if (g.level != bl_seen.level) {
+      bl_seen.level = g.level;
+      if (g.level != bl_level) {   // the console changed it: the DSi Menu's brightness button, a DS Lite's firmware
+        bl_level = g.level;
+        host_backlight.set_level(bl_level);
+        cfg.set("emu.brightness", std::to_string(bl_level));
+        if (!ds::sdl::Config::store(global_ini, "emu.brightness", std::to_string(bl_level)))
+          std::fprintf(stderr, "settings: cannot write %s\n", global_ini.c_str());
+      }
+    }
+    const bool lit[2] = {g.upper || menu_up, g.lower || menu_up};
+    for (int i = 0; i < 2; ++i) bl_off_frames[i] = lit[i] ? 0 : std::min(bl_off_frames[i] + 1, 1000);
+    const bool on[2] = {bl_off_frames[0] < 30, bl_off_frames[1] < 30};
+    if (bl_index[0] == bl_index[1]) host_backlight.set_power(bl_index[0], on[0] || on[1]);
+    else for (int i = 0; i < 2; ++i) host_backlight.set_power(bl_index[i], on[i]);
+  };
+  // Under the supervisor, the lid and the power key put the handheld to sleep, once the console has gone to sleep
+  // itself (its lid sound played). OSperate/docs/contract.md, the control socket.
+  const bool sleep_ctl = g_supervised && g_control >= 0 && !replay && !record;
+  ds::sdl::PowerKey power_key;
+  if (sleep_ctl) power_key.open();
+  bool host_lid_closed = false;   // the lid as the guest is shown it (a close held for Lid::kMinClosedFrames)
+  bool key_closed = false;        // the console's lid is closed for a power-key press, not the real one
+  bool entering_sleep = false;
+  u64  sleep_asked_at = 0, console_asleep_at = 0, suspend_retry_at = 0;
+  int battery_pct = -2; bool battery_chg = false;
+  std::vector<s16> mic, mic_raw;
   // ADC sits well off zero; one-pole DC blocker, ~25 Hz at 32768 Hz.
-  // audio.mic_gain scales what remains (default 0.25).
+  // audio.mic_gain scales what remains (default 0.75).
   double dc = 0.0;
   // Noise gate: floor is the slowest-rising rms seen; a frame under
-  // audio.mic_gate times it (default 5, 0 = off) is sent as silence.
+  // audio.mic_gate times it (default 5, 0 = off) is sent as silence. Only
+  // while the game reads the touchscreen controller's AUX input (loudness
+  // detection): a recording through the DSi's microphone FIFO or DSP keeps
+  // every frame, as gating it cut speech into 16 ms pieces.
   const double mic_gate = cfg.real("audio.mic_gate", 5.0);
   double mic_floor = 1e9;
-  const double mic_gain = cfg.real("audio.mic_gain", 0.25);
-  const size_t mic_per_frame = ds::spu::Spu::SAMPLE_RATE * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ;   // 547
+  const double mic_gain = cfg.real("audio.mic_gain", 0.75);
+  ds::sdl::MicQueue mic_queue(double(ds::spu::Spu::SAMPLE_RATE) * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ);   // ~547.7 a frame
 
   // Wall-clock pacing when there is no audio queue to pace against.
   const double frame_ns = 1e9 * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ;
@@ -2664,6 +3415,7 @@ sdl_ready:
   apply_limiter();
   const double ticks_per_ns = static_cast<double>(SDL_GetPerformanceFrequency()) / 1e9;
 
+  ds::u32 gpu3d_scale2 = scale2_of(cfg.real("video.gpu3d_scale", 1.0));   // video.gpu3d_scale in half units; what the raster runs at is gpu3d_scale2_now()
   const bool show_fps = std::getenv("DS_FPS") != nullptr;
   // Same 60-frame measurement as the DS_FPS log line; holds the last value between measurements.
   bool fps_osd = cfg.flag("video.fps", false);
@@ -2675,6 +3427,9 @@ sdl_ready:
   // every frame at the refresh interval and hide the clusters this finds.
   const double ticks_to_ms = 1e3 / static_cast<double>(SDL_GetPerformanceFrequency());
   std::vector<double> frame_ms, work_ms;   // emu slice; emu + present slice
+  std::vector<double> late_ms;             // how far past its deadline each paced frame's work ended (frame_report.h pacing_report)
+  double late_lost = 0; u64 late_slips = 0;   // the time over the debt the pacer keeps (lost for good), and the frames that lost some
+  bool stats_frame = false, shown_started = false;
   if (frame_limit > 0) { frame_ms.reserve(static_cast<size_t>(frame_limit)); work_ms.reserve(static_cast<size_t>(frame_limit)); }
   Uint64 pace_ticks = 0, draw_ticks_total = 0;
   bool paused = false;
@@ -2721,8 +3476,18 @@ sdl_ready:
   int ff_since = 0;           // frames since the last present, for fast forward's ff_skip
   std::vector<u32> cursor_fb(ds::SCREEN_W * ds::SCREEN_H);   // bottom screen with the pen crosshair
   std::vector<u32> osd_fb(ds::SCREEN_W * ds::SCREEN_H);      // primary screen with the slot digit / FPS counter
-  std::vector<u32> flash_fb[2] = {std::vector<u32>(ds::SCREEN_W * ds::SCREEN_H), std::vector<u32>(ds::SCREEN_W * ds::SCREEN_H)};   // both screens under the screenshot flash
-  int flash_left = 0;                                        // frames of screenshot flash still to show
+  // DS_SPLIT_STAT=1: where each split screen went, said at exit.
+  struct MergeStat {
+    u64 live = 0, shown = 0, windows = 0, drawn_over = 0, gone_live = 0, gone_shown = 0;
+    ~MergeStat() {
+      if (std::getenv("DS_SPLIT_STAT") && (live || shown || windows || drawn_over || gone_live || gone_shown))
+        std::fprintf(stderr, "merge3d: screens merged in the present: %llu with the frame's 3D, %llu showing a captured frame; left at 1x: %llu the windows could not merge, %llu drawn over (cursor, flash, labels), %llu / %llu (3D / captured) whose image was gone\n",
+                     static_cast<unsigned long long>(live), static_cast<unsigned long long>(shown), static_cast<unsigned long long>(windows), static_cast<unsigned long long>(drawn_over),
+                     static_cast<unsigned long long>(gone_live), static_cast<unsigned long long>(gone_shown));
+    }
+  } merge_stat;
+  std::vector<u32> merge_expect[2];   // DS_MERGE3D_CHECK: each split screen as the CPU merges it
+  bool shot_notice = false;                                  // the pending screenshot was asked for by the player: say how it went
   int slot_shown = 0;                                        // frames left to show the slot field
   std::string slot_text;                                     // ... and what it says
   auto show_slot = [&](const std::string& text) { slot_text = text; slot_shown = SLOT_OSD_FRAMES; };
@@ -2774,9 +3539,22 @@ sdl_ready:
   };
   if (cfg.flag("emu.dsi_nand_shortcuts", false)) sync_nand_shortcuts(true);
   std::string shortcuts_note;   // what the last change of the row did, for a toast
+  bool turbo_note = false, turbo_warned = false;   // emu.timing was set to turbo in the menu: a warning toast, once a session (not at launch: the ini says it)
+  std::string gpu3d_note = std::move(gpu3d_refused);   // why GPU 3D did not start (at launch, or from its row), for a toast
   std::vector<ds::sdl::Menu::GameEntry> games =
       boot_firmware && nds.cart ? enumerate_library(cfg) : std::vector<ds::sdl::Menu::GameEntry>{};
   menu.set_games(&games);
+  // POWER CYCLE boots this console's own menu, SWAP the other's, each where its files are all there.
+  // Not for a DSiWare title run without a NAND: there is no DSi Menu to go back to.
+  // The console the session booted as: a game picked from its menu may run on the other machine
+  // (a DS game from the DSi Menu runs as a DS), and POWER CYCLE still means that menu.
+  const bool boot_dsi = nds.dsi;
+  const bool ds_files_ok = !nds.dsi ? nds.can_boot_firmware()
+                                    : file_ok(bios9) && file_ok(bios7) && file_ok(cfg.str("paths.firmware"));
+  menu.set_quit_powers_off(g_supervised);
+  if (console_rows)
+    menu.set_console_rows(nds.dsi ? (dsi_files_ok && !dsi_hle) : ds_files_ok,
+                          nds.dsi ? (ds_files_ok ? 1 : 0) : (dsi_files_ok ? 2 : 0));
   // Armed until a game is launched: after that the cart in the slot is real.
   bool launcher = boot_firmware && nds.cart != nullptr;
   nds.dsi_loader_watch = launcher && nds.dsi;
@@ -2824,7 +3602,7 @@ sdl_ready:
   };
   ds::io::NandPersistPaths dsi_paths = rom_shortcut ? ds::io::NandPersistPaths::beside(shortcut_nand, cfg.str("paths.saves"))
                                      : dsi_hle ? hle_paths(rom_path)
-                                     : dsi_mode ? ds::io::NandPersistPaths::beside(dsi_nand, cfg.str("paths.saves")) : ds::io::NandPersistPaths{};
+                                     : dsi_mode && dsi_nand ? ds::io::NandPersistPaths::beside(dsi_nand, cfg.str("paths.saves")) : ds::io::NandPersistPaths{};
   // Earlier saves go back into the made-up NAND; that becomes the export baseline.
   auto import_dsiware_saves = [&] {
     if (replay) return;
@@ -2833,7 +3611,7 @@ sdl_ready:
     if (r.saves || r.photos) std::fprintf(stderr, "dsi: restored %d title saves, %d photos\n", r.saves, r.photos);
     for (const std::string& n : r.notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
   };
-  if (dsi_hle) import_dsiware_saves();
+  if (dsi_hle) { import_dsiware_saves(); sync_owner(dsi_paths); }
   u64 nand_writes_seen = nds.dsi_nand.writes, nand_quiet_since = 0, nand_exported = nds.dsi_nand.writes;
   auto flush_dsi = [&] {
     if (!dsi_mode || save_readonly || nds.dsi_nand.writes == nand_exported) return;
@@ -2851,10 +3629,14 @@ sdl_ready:
     if (r.files || r.dirs || r.removed) VLOG("dsi sd: %d files written, %d folders made, %d removed in %s\n", r.files, r.dirs, r.removed, nds.dsi_sd.folder().c_str());
     for (const std::string& n : r.notes) std::fprintf(stderr, "dsi sd: %s\n", n.c_str());
   };
+  bool saves_blocked = false;   // the game's save file could not be read: nothing is written beside it, the auto state included
   auto flush_save = [&] {
+    if (saves_blocked) return;
     if (!save_readonly && ((nds.cart && nds.cart->sram_dirty()) || (nds.gba && nds.gba->save.dirty))) write_save(nds, session.sav);
     if (!save_readonly) write_gba_save(nds, session.gba_sav);
-    flush_dsi(); flush_sd();
+    flush_dsi();
+    flush_sd();
+    save_fw_settings();
   };
   // The slot-2 GBA game's save goes out like the battery save, once writes
   // have stopped for a second. The Rumble Pak's motor follows the game: any
@@ -2867,7 +3649,7 @@ sdl_ready:
   bool fb_current = false;
   auto autosave_now = [&] {
     // net_live: quitting would otherwise leave a state resuming a dead conversation.
-    if (!autosave || save_readonly || log.writing() || net_live) return;
+    if (!autosave || save_readonly || saves_blocked || log.writing() || net_live) return;
     // Thumbnail comes from fb_; run one more unscaled frame if stale.
     if (autosave_png && !fb_current) {
       ds::sdl::Display::Target none[2] = {};
@@ -2878,8 +3660,10 @@ sdl_ready:
 #endif
       fb_current = true;
     }
+    // The battery save first: it is small, and it is what must not be lost
+    // if the launcher's patience runs out while the state is being written.
+    flush_save();
     if (!save_state_file(nds, auto_state_path(nds, session.states_dir), display.current_layout())) return;
-    flush_save();   // the .sav and the state never diverge
     if (!autosave_png) return;
     const bool beside = autosave_png_cfg == "true" || autosave_png_cfg == "1";
     std::string png = autosave_png_cfg;
@@ -2943,6 +3727,8 @@ sdl_ready:
     bool per_game = false;
     // Pointer, not a copy: transports come up after this host is built.
     const bool* net_live = nullptr;
+    bool backlight_live = false;
+    const Disp* display2 = nullptr;   // the second window's display under dual_window
 
     Host(ds::sdl::Config& c, NDS& n, Disp& d, VideoSetup& v, const std::string& gi, const std::string& pi, ds::sdl::Input& in)
         : cfg(c), nds(n), display(d), vs(v), global_ini(gi), game_ini(pi), input(in) {}
@@ -2969,6 +3755,8 @@ sdl_ready:
       if (std::strcmp(key, "video.layout") == 0) return Disp::mode_name(effective_mode());
       Disp::Mode m;
       if (cycle_key(key, m)) return in_cycle(m) ? "true" : "false";
+      // Unset, the row shows what is running: a DSi session's default is exact.
+      if (std::strcmp(key, "emu.timing") == 0 && !cfg.has(key)) return ds::timing_name();
       return cfg.str(key, "");
     }
 
@@ -3000,7 +3788,7 @@ sdl_ready:
       // The slot-2 prompt's answer is kept per game whatever SAVE PER GAME says;
       // the menu language is global whatever it says (it is set before a game's file is read).
       const bool game_only = std::strcmp(key, "slot2.ask") == 0;
-      const bool global_only = std::strcmp(key, "ui.language") == 0;
+      const bool global_only = std::strcmp(key, "ui.language") == 0 || std::strcmp(key, "emu.brightness") == 0;   // the console's, not a game's
       const std::string& path = (per_game || game_only) && !global_only && !game_ini.empty() ? game_ini : global_ini;
       if (!ds::sdl::Config::store(path, key, value))
         std::fprintf(stderr, "settings: cannot write %s\n", path.c_str());
@@ -3258,20 +4046,17 @@ sdl_ready:
         if (net_live && *net_live) return tr("NOT DURING A NETWORK SESSION");
         return cfg.num("emu.frameskip", 0) > 0 ? "" : tr("ONLY WITH FRAMESKIP ON");
       case ds::sdl::Dep::PanelEffects:
-        if (display.gl_present()) return "THE GPU SCALES THESE SCREENS";
-        if (display.rga_present()) return "";   // off: exact at whole-number scales, bilinear between
+        if (display.gl_present()) return tr("THE GPU SCALES THESE SCREENS");
         return panel_effects() ? "" : tr("THIS SCREEN SCALES IN HARDWARE");
       case ds::sdl::Dep::GridSeam:
-        if (display.gl_present()) return "THE GPU SCALES THESE SCREENS";
-        if (display.rga_present()) return std::strcmp(s.key, "video.seam") == 0 ? "THE RGA DRAWS THE DARK GRID ONLY" : "";
-        if (!panel_effects()) return "THIS SCREEN SCALES IN HARDWARE";
-        return flag("video.linear", false) ? "BILINEAR IS ON" : "";
+        if (display.gl_present()) return tr("THE GPU SCALES THESE SCREENS");
+        if (!panel_effects()) return tr("THIS SCREEN SCALES IN HARDWARE");
+        return flag("video.linear", false) ? tr("BILINEAR IS ON") : "";
       case ds::sdl::Dep::LcdShader:
         // The GLES present has no grid of its own: it draws every LCD shader.
-        if (display.gl_present()) return flag("video.linear", false) ? "BILINEAR IS ON" : "";
-        if (display.rga_present()) return "";   // the RGA draws the grid for every look
-        if (!panel_effects()) return "THIS SCREEN SCALES IN HARDWARE";
-        return flag("video.linear", false) ? "BILINEAR IS ON" : "";
+        if (display.gl_present()) return flag("video.linear", false) ? tr("BILINEAR IS ON") : "";
+        if (!panel_effects()) return tr("THIS SCREEN SCALES IN HARDWARE");
+        return flag("video.linear", false) ? tr("BILINEAR IS ON") : "";
       case ds::sdl::Dep::Chunky:
         if (display.gl_present()) return "THE GPU SCALES THESE SCREENS";
         return flag("video.linear", false) ? "BILINEAR IS ON" : "";
@@ -3291,6 +4076,9 @@ sdl_ready:
         return l.pip_alpha < 1.0 ? "" : tr("ONLY WHEN THE PIP FADES");
       case ds::sdl::Dep::Dominant:
         return dominant ? "" : tr("DOMINANT LAYOUTS ONLY");
+      case ds::sdl::Dep::SmallScreen:
+        if (!pip && !dominant) return tr("PIP AND DOMINANT LAYOUTS ONLY");
+        return panel_effects() ? "" : tr("THIS SCREEN SCALES IN HARDWARE");
       case ds::sdl::Dep::DominantThreshold:
         if (!dominant) return tr("DOMINANT LAYOUTS ONLY");
         return cfg.str("video.dominant_ratio", "auto") == "auto" ? "" : tr("ONLY WHEN THE RATIO IS AUTO");
@@ -3313,8 +4101,29 @@ sdl_ready:
         return cfg.str("paths.gba_games").empty() ? tr("NEEDS PATHS.GBA_GAMES") : "";
       case ds::sdl::Dep::RumblePak:
         return nds.slot2 && nds.slot2->kind() == ds::slot2::Kind::RumblePak ? "" : tr("NO RUMBLE PAK IN SLOT 2");
+      case ds::sdl::Dep::DsiFirmware: {
+        const auto have = [&](const char* k) { const std::string p = cfg.str(k); return !p.empty() && std::filesystem::exists(p); };
+        return (have("paths.bios9i") && have("paths.bios7i")) || have("paths.dsi_firmware") ? "" : tr("NO DSI BIOS OR FIRMWARE");
+      }
+      case ds::sdl::Dep::HostBacklight:
+        return backlight_live ? "" : tr("ONLY WHEN DSPERATE RUNS THE BACKLIGHTS");
       case ds::sdl::Dep::SolarSensor:
         return nds.gba_cart() && nds.gba_cart()->solar_sensor() ? "" : tr("NO BOKTAI CARTRIDGE IN SLOT 2");
+      case ds::sdl::Dep::Gpu3dScale: {
+        // What gpu3d_scale2_now() holds the raster to 1x for, said on the row. The config for what the menu can
+        // change (so a row just set greys this one at once), the display for the rest.
+        const char* const api = nds.gpu3d.renderer().gpu_api();
+        if (!*api) return flag("video.gpu3d", false) ? tr("GPU 3D IS NOT AVAILABLE HERE") : tr("ONLY WITH GPU 3D ON");
+        if (std::strcmp(api, "Vulkan") != 0) return tr("VULKAN ONLY");
+        Disp::MergeBlock b = display.merge3d_block();
+        if (b == Disp::MergeBlock::None && display2) b = display2->merge3d_block();
+        switch (b) {
+          case Disp::MergeBlock::NoVulkanPresent: return tr("NEEDS THE VULKAN PRESENT");
+          case Disp::MergeBlock::ChunkySource: return tr("NOT WITH CHUNKY ON");
+          case Disp::MergeBlock::None: break;
+        }
+        return "";
+      }
       }
       return "";
     }
@@ -3324,6 +4133,8 @@ sdl_ready:
   host.reconfigure_input = [&] { input.configure(cfg); };
   host.fw_override = fw_override;
   host.net_live = &net_live;
+  host.backlight_live = backlight_live;
+  host.display2 = dual_window ? &display2 : nullptr;
   host.reopen = [&] { reopen_display(); };
   // Whole layout re-read from the config in one go. Mode is the LAYOUT
   // row's pending choice if one was made, else the live one (a hotkey or
@@ -3345,6 +4156,8 @@ sdl_ready:
     host.pending_mode.clear();
     display.set_layout(want.layout);
     vs.layout = want.layout;
+    display.set_small_screen_fx(want.small_screen_fx);
+    vs.small_screen_fx = want.small_screen_fx;
     pip_alpha = static_cast<int>(want.layout.pip_alpha * 255.0 + 0.5);
     apply_visibility();
     menu_dirty = true;
@@ -3367,9 +4180,20 @@ sdl_ready:
       if (!ds::i18n::set_language(v)) std::fprintf(stderr, "lang: no %s translation, so the menus stay in English\n", v.c_str());
       return;
     }
+    if (is("emu.dsi_camera_image")) { apply_camera_image(nds, cfg); return; }
+    if (is("emu.brightness")) {
+      bl_level = std::clamp(std::atoi(v.c_str()), 1, 5);
+      if (backlight_live) {
+        host_backlight.set_level(bl_level);
+        nds.io.set_backlight_level(bl_level);   // the DSi's own level: its menu shows the same
+        bl_seen.level = nds.io.backlight().level;
+      }
+      return;
+    }
     if (is("slot2.solar")) { if (ds::slot2::GameCart* g = nds.gba_cart()) g->set_light_level(std::atoi(v.c_str())); return; }
     if (is("emu.frameskip")) { if (!net_live) fs_limit = std::atoi(v.c_str()); return; }
     if (is("emu.frameskip_mode")) { fs_adaptive = v != "fixed"; return; }
+    if (is("emu.timing")) { if (v == "turbo" && !turbo_warned) turbo_warned = turbo_note = true; return; }   // read at launch; the warning is the frame loop's toast
     if (is("emu.dsi_nand_shortcuts")) {
       shortcuts_note = sync_nand_shortcuts(on);   // shown by the frame loop's toast
       if (boot_firmware && nds.cart) games = enumerate_library(cfg);
@@ -3380,6 +4204,7 @@ sdl_ready:
     if (is("emu.speed")) { speed_pct = std::atoi(v.c_str()); apply_limiter(); return; }
     if (is("emu.limiter")) { limiter_mode = v; apply_limiter(); return; }
     if (is("audio.buffer_size")) { apply_audio_buffer(v); return; }
+    if (is("audio.hw_filter")) { apply_hw_audio(on); return; }
     if (is("audio.latency_frames")) { audio.set_buffer_ms(std::atoi(v.c_str()) * ds::sdl::Audio::FRAME_MS); return; }
     if (is("emu.ff_speed")) { ff_speed = std::atoi(v.c_str()); return; }
     if (is("emu.ff_skip")) { ff_skip = std::atoi(v.c_str()); return; }
@@ -3390,7 +4215,12 @@ sdl_ready:
       session.refresh_analog(nds, cfg);
       return;
     }
-    if (is("video.aa")) { apply_aa(nds, v); return; }
+    if (is("video.aa")) {
+      ds::gpu::Renderer3D& r3 = nds.gpu3d.renderer();
+      if (*r3.gpu_api() && aa_on(v) != r3.aa()) warm_gpu3d(aa_on(v), gpu3d_scale2, true);   // the raster is rebuilt for it at the next frame
+      apply_aa(nds, v);
+      return;
+    }
     if (is("video.colour")) { apply_colour(nds, v); return; }
     // 3D RESOLUTION: at once, the windows kept, when they are GLES either way;
     // else the windows reopen as for the scaler's settings (which reads it).
@@ -3404,7 +4234,12 @@ sdl_ready:
       open_hires_now();
       return;
     }
-    if (is("video.gpu3d")) { std::string why; if (!nds.gpu3d.renderer().set_gpu(on, &why)) std::fprintf(stderr, "gpu3d: unavailable (%s), drawing on the CPU\n", why.c_str()); return; }
+    if (is("video.gpu3d")) { std::string why; if (on) warm_gpu3d(nds.gpu3d.renderer().aa(), gpu3d_scale2, true); if (!nds.gpu3d.renderer().set_gpu(on, &why)) { std::fprintf(stderr, "gpu3d: unavailable (%s), drawing on the CPU\n", why.c_str()); gpu3d_note = why.empty() ? "?" : why; } return; }
+    if (is("video.gpu3d_scale")) {
+      gpu3d_scale2 = scale2_of(std::atof(v.c_str()));
+      if (*nds.gpu3d.renderer().gpu_api()) warm_gpu3d(nds.gpu3d.renderer().aa(), gpu3d_scale2, true);
+      return;
+    }
     if (is("video.gpu_present")) { host.reopen_wanted = true; return; }
     if (is("video.fps")) { fps_osd = on; if (on && !show_fps) { fps_mark = SDL_GetPerformanceCounter(); emu_ticks = draw_ticks = wait_ticks = 0; } return; }
     if (is("video.pip_touch_hold")) { pip_touch_hold = std::max(0, std::atoi(v.c_str())); return; }
@@ -3416,7 +4251,8 @@ sdl_ready:
       return;
     }
     if (is("video.layout") || is("video.screen") || is("video.pip_corner") || is("video.pip_scale") ||
-        is("video.pip_alpha") || is("video.screen_gap") || is("video.dominant_ratio") || is("video.dominant_threshold")) {
+        is("video.pip_alpha") || is("video.screen_gap") || is("video.dominant_ratio") || is("video.dominant_threshold") ||
+        is("video.small_screen_fx")) {
       host.layout_wanted = true;
       return;
     }
@@ -3452,6 +4288,7 @@ sdl_ready:
   ds::sdl::Rect toast_last{};          // what the canvas has to take back out
   constexpr int TOAST_FRAMES = 240;    // four seconds: long enough to read two lines
   constexpr int TOAST_INFO_FRAMES = 150;
+  constexpr int TOAST_SHOT_FRAMES = 90;   // a screenshot's notice: a glance
   // DSi state loaded without an SD card. Twice a toast's time.
   auto sd_note_toast = [&] {
     if (nds.sd_card_note.empty()) return;
@@ -3464,6 +4301,7 @@ sdl_ready:
   };
   sd_note_toast();   // covers the state autoloaded at startup
   bool dsp_warned = false;   // the DSP warning below has been shown for this start
+  bool dsi_timing_warned = false;   // so has the timing one
 
   // What the frame draws of them this frame: the toast and the indicators each go
   // to the GLES presenter's overlay where there is one (set below), else here.
@@ -3515,6 +4353,9 @@ sdl_ready:
   // --lan-join. What a session takes away, it gives back on the way out.
   // Set when a guest heard nobody: see begin_guest_scan below.
   bool guest_retry_armed = false, radio_was_on = false, scanning = false;
+  // net.mode = join with no answer yet: keep trying from the frame loop.
+  bool join_pending = false;
+  Uint32 next_join_ms = 0;
   bool knobs_held = false;
   int held_speed = 100; std::string held_limiter = "auto";
   int  held_fs_limit = 0;
@@ -3555,29 +4396,46 @@ sdl_ready:
       std::fprintf(stderr, "net: the frame limiter is back where it was -- the session is over\n");
     }
   };
+  // Keep each line to about 24 characters: toast_box truncates past two
+  // thirds of the DS screen width.
+  auto net_toast = [&](const char* title, const char* detail, int frames, ToastKind kind = ToastKind::Info) {
+    Toast t;
+    t.kind = kind;
+    t.header = "Local wireless";
+    t.title = title;
+    if (detail) t.detail = detail;
+    t.frames = frames;
+    toasts.push(std::move(t));
+  };
+  // net.lan_timeout_ms (DS_LAN_TIMEOUT_MS wins): how long one MP wait may
+  // hold the frame. Over a Wi-Fi access point, raise it before the games give up.
+  auto make_lan = [&] {
+    auto l = std::make_unique<ds::net::LanMp>();
+    const char* env = std::getenv("DS_LAN_TIMEOUT_MS");
+    l->set_recv_timeout_ms(env ? std::atoi(env) : static_cast<int>(cfg.num("net.lan_timeout_ms", ds::net::LanMp::kDefaultRecvTimeoutMs)));
+    // net.lan_horizon (DS_LAN_HORIZON wins): the MP host tells its clients how long it will send nothing, so
+    // they keep emulating instead of stopping for its next frame. Only between consoles that both have it on.
+    { const char* hz = std::getenv("DS_LAN_HORIZON"); l->set_horizon(hz ? std::atoi(hz) != 0 : cfg.flag("net.lan_horizon", false)); }
+    if (l->recv_timeout_ms() != ds::net::LanMp::kDefaultRecvTimeoutMs) VLOG("lan: MP waits bounded at %d ms\n", l->recv_timeout_ms());
+    return l;
+  };
   set_net_mode = [&](const std::string& mode) {
     // Down first: a guest says goodbye rather than going silent.
-    if (lan) { lan->end_session(); nds.io.wifi.set_transport(nullptr); lan.reset(); }
+    join_pending = false;
+    if (lan) { lan->cancel_join(); lan->end_session(); nds.io.wifi.set_transport(nullptr); lan.reset(); }
     if (slirp) { nds.io.set_net_driver(nullptr); slirp->stop(); slirp.reset(); }
     const bool was_live = net_live;
     net_live = false;
 
     if (mode == "internet") {
-      // Wiimmfi's resolver answers Nintendo's own hostnames with its own
-      // servers. wifi.dns takes any address, since this has moved before.
-      constexpr ds::u32 kWiimmfiDns = 0xB23E2BD4;   // 178.62.43.212
+      // Wiimmfi's and WiiLink's resolvers answer Nintendo's own hostnames
+      // with their own servers. wifi.dns also takes any address, since
+      // these have moved before.
       auto dns = ds::net::SlirpDriver::Dns::Custom;
-      ds::u32 dns_addr = kWiimmfiDns;
+      ds::u32 dns_addr = ds::net::SlirpDriver::kWiimmfiDns;
       const std::string where = dns_arg ? dns_arg : cfg.str("wifi.dns", "wiimmfi");
-      if (where == "host") { dns = ds::net::SlirpDriver::Dns::Host; dns_addr = 0; }
-      else if (where != "wiimmfi") {
-        in_addr parsed{};
-        if (inet_pton(AF_INET, where.c_str(), &parsed) == 1) {
-          dns_addr = ntohl(parsed.s_addr);
-        } else {
-          std::fprintf(stderr, "wifi.dns: \"%s\" is not host, wiimmfi or an address; using wiimmfi\n", where.c_str());
-        }
-      }
+      if (!ds::net::SlirpDriver::parse_dns(where, dns, dns_addr))
+        std::fprintf(stderr, "wifi.dns: \"%s\" is not host, wiimmfi, wiilink or an address; using wiimmfi\n", where.c_str());
       slirp = std::make_unique<ds::net::SlirpDriver>();
       if (!slirp->start(dns, dns_addr)) {
         std::fprintf(stderr, "internet: %s\n", slirp->error().c_str());
@@ -3588,16 +4446,27 @@ sdl_ready:
         VLOG("internet: up, DNS %s\n", where.c_str());
       }
     } else if (mode == "auto" || mode == "guest" || mode == "host" || mode == "join") {
-      lan = std::make_unique<ds::net::LanMp>();
+      lan = make_lan();
       bool up = lan->ok();
       if (up && (mode == "auto" || mode == "guest")) {
         // Same scan either way; auto may fall back to hosting, guest may not.
         const auto role = lan->start_auto(lan_name, 2500, 16, mode == "auto");
         up = role != ds::net::LanMp::Role::None;
         if (up) VLOG("netplay: %s\n", role == ds::net::LanMp::Role::Host ? "no session heard, hosting" : ("joined " + lan->peer_name()).c_str());
+      } else if (up && mode == "join") {
+        // Not start_client: a guest launched before its host would give up
+        // after one try. Wait a moment for a host that is already up, then
+        // keep the attempt running from the frame loop (join_pending).
+        up = lan->begin_join(lan_name, lan_join) && lan->step_join(2000) == 1;
+        if (!up && lan->ok()) {
+          join_pending = true;
+          next_join_ms = SDL_GetTicks() + 1000;
+          std::fprintf(stderr, "lan: %s not answering yet (%s); still trying\n", lan_join, lan->error().c_str());
+          net_toast(tr("WAITING FOR HOST"), lan_join, TOAST_INFO_FRAMES);
+          return;
+        }
       } else if (up) {
-        up = mode == "join" ? lan->start_client(lan_name, lan_join)
-                            : lan->start_host(lan_host ? lan_host : lan_name, 16);
+        up = lan->start_host(lan_host ? lan_host : lan_name, 16);
       }
       if (!up) {
         std::fprintf(stderr, "lan: %s\n", lan->error().c_str());
@@ -3607,7 +4476,12 @@ sdl_ready:
       } else {
         VLOG("lan: %s, player %d\n", lan->is_host() ? "hosting" : "joined", lan->my_id());
         nds.io.wifi.set_transport(lan.get());
-        net_live = true;
+        // Hosting with nobody in the session is not a live session (LanMp::live). net.mode = auto hosts
+        // whenever nobody else is on the LAN yet, so a player alone would otherwise lose save states, fast
+        // forward, speed, frameskip, reset and the pausing menu for the whole game. The guest watch in the
+        // frame loop makes the host live when the first guest joins and gives it all back when the last leaves.
+        net_live = lan->live();
+        if (!net_live) std::fprintf(stderr, "lan: hosting, nobody has joined: single play until a guest does\n");
       }
     }
 
@@ -3627,20 +4501,9 @@ sdl_ready:
   // early). Spread across frames, unlike start_auto's blocking scan.
   Uint32 scan_began_ms = 0;
   constexpr Uint32 kScanMs = 2500;   // as start_auto: a host beacons once a second
-  // Short lines: a toast is at most two thirds of the screen wide, and the
-  // pixel toast's face (no nibkit) holds about 24 characters.
-  auto net_toast = [&](const char* title, const char* detail, int frames, ToastKind kind = ToastKind::Info) {
-    Toast t;
-    t.kind = kind;
-    t.header = "Local wireless";
-    t.title = title;
-    if (detail) t.detail = detail;
-    t.frames = frames;
-    toasts.push(std::move(t));
-  };
   auto begin_guest_scan = [&] {
     guest_retry_armed = false;
-    if (!lan) lan = std::make_unique<ds::net::LanMp>();
+    if (!lan) lan = make_lan();
     if (!lan->ok() || !lan->start_discovery()) {
       std::fprintf(stderr, "lan: %s\n", lan->error().c_str());
       lan.reset();
@@ -3839,7 +4702,7 @@ sdl_ready:
         return;
       }
       if (!open_dsi_sd()) return;
-      // Replaces the DS firmware; its settings sidecar left alone from here on.
+      // Replaces the DS firmware (its settings saved by flush_save above); the DSi's takes its override.
       if (have_dsi_fw && !cli.has("paths.firmware") && fw != dsi_fw) {
         if (!nds.load_bios(bios9, bios7, dsi_fw, user, &err)) {
           std::fprintf(stderr, "launcher: dsi firmware: %s\n", err.c_str());
@@ -3847,8 +4710,9 @@ sdl_ready:
           return;
         }
         nds.set_wifi_mac_suffix(static_cast<u32>(cfg.num("net.mac_suffix", 0)));
-        fw_override.clear();
-        host.fw_override.clear();
+        fw_override = nds.firmware_synthetic ? std::string() : override_for(dsi_fw);
+        host.fw_override = fw_override;
+        load_fw_settings();
         VLOG("launcher: DSi firmware %s\n", dsi_fw.c_str());
       }
       nds.dsi_nand.close();
@@ -3902,8 +4766,9 @@ sdl_ready:
     if (pick_dsi) {
       dsi_paths = pick_shortcut ? ds::io::NandPersistPaths::beside(shortcut_nand, cfg.str("paths.saves")) : hle_paths(pick);
       import_dsiware_saves();
+      sync_owner(dsi_paths);
       nand_writes_seen = nand_exported = nds.dsi_nand.writes;
-      std::fprintf(stderr, "launcher: %s on the DSi (EXPERIMENTAL)\n", pick.c_str());
+      std::fprintf(stderr, "launcher: %s on the DSi\n", pick.c_str());
     }
     // --save deliberately not carried over: it pins one file for the command-line ROM.
     launcher = false;
@@ -3918,14 +4783,22 @@ sdl_ready:
     session.load_enabled(nds);
     session.refresh_analog(nds, cfg);
     fill_slot2(choose_slot2());
+    session.sav = choose_cart_save();
     rumble_seen = gba_writes_seen = 0;
-    load_save(nds, session.sav);
-    // After the battery save, so the state's SRAM wins; never during replay/recording.
+    if (!load_save(nds, session.sav)) {
+      // Nothing of this game may be written over a save that could not be read.
+      start_failed(pick, tr("SAVE CANNOT BE READ"));
+      saves_blocked = true;
+      input.request_quit();
+      return;
+    }
+    // After the battery save: the game goes on from the state's save memory; never during replay/recording.
     if (const std::string a = log.reading() || log.writing()
                                   ? std::string()
                                   : autoload_path(nds, session.states_dir, cfg.flag("emu.autoload", false));
         !a.empty() && load_state_file(nds, a, loaded_layout, got_layout)) {
       std::fprintf(stderr, "state: autoloaded %s\n", a.c_str());
+      nds.io.wifi.retell_transport();
       session.refresh_analog(nds, cfg);
       apply_loaded_layout();
       sd_note_toast();
@@ -3944,6 +4817,7 @@ sdl_ready:
       menu_ms = now_ms;
       if (host.capturing()) menu_dirty = true;   // shows "PRESS ANY..." until collected
       menu.face_presses(input.take_menu_faces());
+      bool cycle_swap = false;   // SWAP falls through to POWER CYCLE's case
       Menu::Result result = menu.update(input.take_menu_presses(), input.menu_held(), elapsed);
 #if DSPERATE_NIBKIT_MENU
       // The shared menu is on the bottom screen, which takes taps: the DS
@@ -3978,8 +4852,10 @@ sdl_ready:
         if (save_readonly) { std::fprintf(stderr, "state: not during a replay\n"); break; }
         if (log.writing()) { std::fprintf(stderr, "state: not while recording\n"); break; }
         apply_cheat_changes();
+        flush_save();   // what the game has written so far reaches its file before the state replaces the memory
         // A load leaves the menu too: the player wants to see where they landed.
         if (load_state_file(nds, state_path(nds, session.states_dir, menu.slot()), loaded_layout, got_layout)) {
+          nds.io.wifi.retell_transport();   // a host alone may load; the state carries the radio
           session.refresh_analog(nds, cfg);
           apply_loaded_layout();
           sd_note_toast();
@@ -3992,9 +4868,25 @@ sdl_ready:
           flush_save();
         } else refresh_slots();
         break;
-      case Menu::Result::Launch: apply_cheat_changes(); launch_game(menu.chosen()); break;
+      case Menu::Result::Launch:
+        apply_cheat_changes();
+        if (no_firmware) {
+          // Nothing ran: the game gets a session of its own, the way a launcher would start it.
+          std::fprintf(stderr, "launcher: %s, by direct boot\n", menu.chosen().c_str());
+          g_restart_args = command_line_for(argc, argv, rom_argi, menu.chosen());
+          setenv("DSPERATE_PICKED", "1", 1);
+          g_restart = true;
+          input.request_quit();
+          break;
+        }
+        launch_game(menu.chosen());
+        break;
       case Menu::Result::FastForward: ff_toggle = !ff_toggle; VLOG("fast forward %s\n", ff_toggle ? "on" : "off"); break;
-      case Menu::Result::Quit: apply_cheat_changes(); input.request_quit(); break;
+      case Menu::Result::Quit:
+        apply_cheat_changes();
+        if (g_supervised) { std::fprintf(stderr, "power off\n"); g_exit_code = kExitPowerOff; }
+        input.request_quit();
+        break;
       case Menu::Result::Delete: {
         const std::string path = slot_path(menu.doomed_slot());
         if (std::remove(path.c_str()) != 0) std::fprintf(stderr, "state: cannot delete %s: %s\n", path.c_str(), std::strerror(errno));
@@ -4003,6 +4895,24 @@ sdl_ready:
         if (menu.doomed_slot() == Menu::kAutoSlot) { std::string png = path; png.replace(png.size() - 3, 3, "png"); std::remove(png.c_str()); }
         if (menu.doomed_slot() == menu.slot()) g_state_refused.clear();
         refresh_slots();
+        break;
+      }
+      // Same guards as a reset. SWAP keeps the choice for a start with no game named (loader.console).
+      case Menu::Result::Swap: cycle_swap = true; [[fallthrough]];
+      case Menu::Result::PowerCycle: {
+        const bool swap = cycle_swap;
+        const char* what = swap ? "swap" : "power cycle";
+        if (net_live) { std::fprintf(stderr, "%s: not during a network session\n", what); break; }
+        if (save_readonly) { std::fprintf(stderr, "%s: not during a replay\n", what); break; }
+        if (log.writing()) { std::fprintf(stderr, "%s: not while recording\n", what); break; }
+        apply_cheat_changes();
+        const bool to_dsi = swap ? !boot_dsi : boot_dsi;
+        if (swap && !ds::sdl::Config::store(global_ini, "loader.console", to_dsi ? "dsi" : "ds"))
+          std::fprintf(stderr, "swap: cannot write loader.console to %s\n", global_ini.c_str());
+        std::fprintf(stderr, "%s: to the %s\n", what, to_dsi ? "DSi Menu" : "DS menu");
+        g_restart_args = firmware_command_line(argc, argv, rom_argi, to_dsi);
+        g_restart = true;
+        input.request_quit();
         break;
       }
       // Same guards as a load.
@@ -4027,6 +4937,7 @@ sdl_ready:
         if (!nds.gba_mode() && (!boot_firmware || nds.dsi)) nds.setup_direct_boot();
         if (nds.dsi && dsi_title_lo && !dsi_menu) nds.dsi_autoload(dsi_title_lo);
         mp_ever = false;
+        nds.io.wifi.retell_transport();   // a host alone may reset; the radio is off again
 #if DSPERATE_CHEEVOS
         if (cheevos_on) { cheevos.after_reset(); indicators.clear(); }
 #endif
@@ -4074,10 +4985,37 @@ sdl_ready:
       host.commit();
       hires_switches.erase(hires_switches.begin());
     }
+    // Without dumps the game list is all there is: nothing may close it into a machine with no menu.
+    if (no_firmware && (!paused || !menu.open())) {
+      menu.open_games();
+      set_paused(true);
+      menu_dirty = true;
+    }
     if (frames == 120) ds::place_foreign_threads();
     SDL_Event e;
     input.set_menu_open(menu.open());
     while (SDL_PollEvent(&e)) input.handle(e, display, dual_window ? &display2 : nullptr);
+#if DSPERATE_NET
+    // Guest watch: a host is live only while a guest is in its session. set_net_mode decides that once,
+    // when the session comes up; this follows it. The first guest in takes save states, fast forward,
+    // frameskip, speed and reset away as a session from the start would, and an open pause menu stops
+    // pausing and becomes the overlay (the machine cannot stop under a peer); the last one out gives it all
+    // back. Checked before this frame's hotkeys, so a state saved as the guest arrives is refused.
+    if (lan && lan->is_host() && lan->live() != net_live) {
+      net_live = !net_live;
+      if (net_live) take_away_for_session();
+      else give_back_after_session();
+      menu.set_network_session(net_live);
+      if (menu.open()) {
+        if (net_live) { set_paused(false); display.set_page(true); }
+        else set_paused(true);
+        menu_dirty = true;
+      }
+      std::fprintf(stderr, net_live ? "lan: a guest joined: no save states, fast forward, speed, frameskip or reset until the last one leaves\n"
+                                    : "lan: the last guest left: single play again\n");
+      net_toast(net_live ? tr("PLAYER JOINED") : tr("PLAYER LEFT"), net_live ? tr("SAVE STATES ARE OFF") : tr("SAVE STATES ARE BACK"), TOAST_INFO_FRAMES);
+    }
+#endif
     for (ds::sdl::Action a : input.take_actions()) {
       using A = ds::sdl::Action;
       switch (a) {
@@ -4093,8 +5031,8 @@ sdl_ready:
         }
         else pause_pending = true;
         break;
-      case A::VolumeUp: audio.set_volume(audio.volume() + 10); audio.set_muted(false); VLOG("volume %d%%\n", audio.volume()); break;
-      case A::VolumeDown: audio.set_volume(audio.volume() - 10); VLOG("volume %d%%\n", audio.volume()); break;
+      case A::VolumeUp: nds.io.dsi_volume_button(true); audio.set_volume(audio.volume() + 10); audio.set_muted(false); VLOG("volume %d%%\n", audio.volume()); break;
+      case A::VolumeDown: nds.io.dsi_volume_button(false); audio.set_volume(audio.volume() - 10); VLOG("volume %d%%\n", audio.volume()); break;
       case A::Mute: audio.set_muted(!audio.muted()); VLOG("%s\n", audio.muted() ? "muted" : "unmuted"); break;
       // Anything moving the screens while paused must recomposite the menu.
       case A::Fullscreen: display.toggle_fullscreen(); if (dual_window) display2.toggle_fullscreen(); menu_dirty = true; break;
@@ -4138,7 +5076,7 @@ sdl_ready:
         if (!session.game_ini.empty()) ds::sdl::Config::store(session.game_ini, "video.pip_corner", Disp::corner_name(l.corner));
         break;
       }
-      case A::Screenshot: if (paused) screenshot(nds, session.shots_dir, display.current_layout()); else shot_pending = true; break;
+      case A::Screenshot: if (paused) screenshot(nds, session.shots_dir, display.current_layout()); else { shot_pending = true; shot_notice = true; } break;
       case A::Lid: input.set_lid(!input.lid()); VLOG("lid: %s\n", input.lid() ? "closed" : "open"); if (input.lid()) flush_save(); break;
       case A::SlotNext: state_slot = (state_slot + 1) % 10; show_slot(std::to_string(state_slot)); VLOG("state slot %d\n", state_slot); break;
       case A::SlotPrev: state_slot = (state_slot + 9) % 10; show_slot(std::to_string(state_slot)); VLOG("state slot %d\n", state_slot); break;
@@ -4155,7 +5093,9 @@ sdl_ready:
         if (net_live) { std::fprintf(stderr, "state: not during a network session\n"); break; }
         if (save_readonly) { std::fprintf(stderr, "state: not during a replay\n"); break; }
         if (log.writing()) { std::fprintf(stderr, "state: not while recording\n"); break; }
+        flush_save();   // as the menu's load
         if (load_state_file(nds, state_path(nds, session.states_dir, state_slot), loaded_layout, got_layout)) {
+          nds.io.wifi.retell_transport();   // as the menu's load
           session.refresh_analog(nds, cfg);
           apply_loaded_layout();
           audio.clear();
@@ -4181,6 +5121,10 @@ sdl_ready:
     if (paused) {
       // Nothing runs behind the menu, so composite only on a change.
       pump_menu();
+      update_backlight(menu.open());
+      if (leds_live) host_leds.set_low(nds.io.battery_low());
+      update_volume();
+      update_jack();
       if (menu.open() && (menu_dirty || menu.dirty())) {
         menu_dirty = false;
         menu.clear_dirty();
@@ -4201,6 +5145,7 @@ sdl_ready:
         // Dual-window: `display` is opened with only_screen 0, so it's the
         // top screen. Otherwise the layout's primary screen.
         const int menu_screen = dual_window ? 0 : display.current_layout().primary;
+        nds.gpu.resolve_split3d();
         const u32* src[2] = {nds.gpu.framebuffer(0), nds.gpu.framebuffer(1)};
         const u32* fb[2];
         for (int i = 0; i < 2; ++i) {
@@ -4212,6 +5157,15 @@ sdl_ready:
         // a 256x192 scratch goes through the scaler like a frame.
         const bool on_canvas = display.canvas_capable();
         if (!on_canvas) menu.draw(ds_canvas(menu_fb[menu_screen].data()));
+        // Without dumps: what is missing, on the screen the list is not on.
+        // A dump that failed to load put every part on the stand-ins: that one is named, not "needed".
+        if (no_firmware)
+          ds::sdl::draw_notice(ds_canvas(menu_fb[1 - menu_screen].data()), tr("NO VALID FIRMWARE"),
+                               !bios_error.empty() ? (bios_error.find("firmware") != std::string::npos ? tr("FIRMWARE IS BAD") : tr("DS BIOS IS BAD"))
+                               : !nds.bios_native && nds.firmware_synthetic ? tr("BIOS AND FW NEEDED")
+                               : !nds.bios_native                           ? tr("DS BIOS NEEDED")
+                                                                            : tr("FIRMWARE NEEDED"),
+                               tr("GAMES START WITHOUT THE DS MENU"));
         ds::sdl::Display::Target target[2] = {};
         if (dual_window) sync_dual_modes(display, display2);
         bool scaled = display.begin_frame(target);
@@ -4251,6 +5205,12 @@ sdl_ready:
       // Paused: no frame to evaluate, but idle() still works the queue (pending unlock, token refresh).
       if (cheevos_on) { cheevos.idle(nds); cheevos_show(); cheevos_menu_follow(); }
 #endif
+#if DSPERATE_NET
+      // A host alone really stops behind its menu, but keeps its door open: it still beacons and answers
+      // a guest joining, and the guest watch above then lifts the pause. Without this a paused host is
+      // invisible, and a second player's auto would host a session of its own.
+      if (lan && lan->is_host()) lan->process();
+#endif
       SDL_Delay(10);
       continue;
     }
@@ -4261,14 +5221,31 @@ sdl_ready:
     input.set_analog_patch(nds.analog_patch);
     input.update_stylus();
     ds::input::Frame in = input.frame();
+    // A motion accessory feels the handheld (or the stick) as it is now. Not in
+    // the input log: a replay holds the console flat.
+    if (nds.slot2 && nds.slot2->kind() == ds::slot2::Kind::MotionPak) {
+      float sx = 0, sy = 0;
+      const bool right = cfg.str("slot2.motion_stick", "right") != "left";
+      if (motion.kind() == ds::sdl::MotionSource::Kind::Stick) input.set_motion_stick(right ? "right" : "left");   // the row is live
+      if (!menu_over_live && !log.reading()) input.stick_position(right, sx, sy);
+      ds::slot2::Motion m;   // flat, for a replay and for a controller that has gone
+      if (!log.reading() && !(motion.kind() == ds::sdl::MotionSource::Kind::Pad ? input.pad_motion(m, motion.matrix()) : (m = motion.read(sx, sy), true))) m = ds::slot2::Motion{};
+      static_cast<ds::slot2::MotionPak&>(*nds.slot2).set_motion(m);
+    }
     if (menu_over_live) {
       const bool lid_was = in.lid;
       in = ds::input::Frame{};
       in.lid = lid_was;   // hinge is console state, not an input
     }
+    if (log.reading() && !log.read(in)) {
+      if (!replay_then_play) break;   // the controls still quit; the log ends the run
+      // The scene is set up: from here it is played. Still a replay's run otherwise (read-only save, frozen
+      // clock, no state slots), so the next one starts the same.
+      std::fprintf(stderr, "replay: ended at frame %llu; the controls take over\n", static_cast<unsigned long long>(nds.frame_count));
+      log.close();
+    }
     ds::sdl::latlog::poll(nds.frame_count, in.buttons);
     if (log.reading()) {
-      if (!log.read(in)) break;   // the controls still quit; the log ends the run
       ds::input::apply(nds, in);
     } else {
       bool closed;
@@ -4278,6 +5255,63 @@ sdl_ready:
         input.set_lid(closed);
         if (closed) flush_save();
       }
+      host_lid_closed = closed;
+      if (sleep_ctl) {
+        const u64 now = SDL_GetTicks64();
+        const ds::sdl::PowerPress press = power_key.poll(now);
+        if (press == ds::sdl::PowerPress::Long) {
+          std::fprintf(stderr, "power off: the power key\n");
+          g_exit_code = kExitPowerOff;
+          input.request_quit();
+        } else if (press == ds::sdl::PowerPress::Short && !input.lid()) {
+          VLOG("sleep: the power key\n");
+          key_closed = true;
+          input.set_lid(true);
+          flush_save();
+        }
+        // The real lid (or a power-key press), not the guest's: a close is held for the guest past a
+        // wake, and its still-sleeping console would send the handheld straight back to sleep.
+        if (!key_closed && !lid.switch_closed()) {
+          entering_sleep = false;
+        } else if (input.lid() && now >= suspend_retry_at) {
+          if (!entering_sleep) { entering_sleep = true; sleep_asked_at = now; console_asleep_at = 0; }
+          if (nds.io.sleeping && !console_asleep_at) console_asleep_at = now;
+          // Asleep, and the lid sound's tail drained from the audio queue; or a game that never sleeps.
+          if ((console_asleep_at && now - console_asleep_at >= 200) || now - sleep_asked_at >= 3000) {
+            std::fprintf(stderr, "sleep: the console is %s; suspending\n", console_asleep_at ? "asleep" : "still awake");
+            flush_save();
+            audio.close_for_sleep();
+            if (leds_live) host_leds.before_sleep();
+            const bool woke = request_suspend();
+            audio.open_after_sleep();
+            if (leds_live) host_leds.after_sleep();
+            pacer.reset();
+            fs_debt_ms = 0;
+            const u64 after = SDL_GetTicks64();
+            power_key.ignore_until_release(after);
+            entering_sleep = false;
+            if (!woke) { std::fprintf(stderr, "sleep: the supervisor could not suspend\n"); suspend_retry_at = after + 10000; }
+            else std::fprintf(stderr, "sleep: woke\n");
+            nds.io.resync_rtc_clock();
+            // A power-key sleep ends with the press that woke it; a closed lid keeps the console asleep (and goes again).
+            if (key_closed) { key_closed = false; input.set_lid(lid.switch_closed() || host_lid_closed); }
+          }
+        }
+      }
+      if (battery_live && battery_wait-- == 0) {
+        battery_wait = 120;
+        int pct; bool chg;
+        if (host_battery.read(pct, chg)) {
+          if (pct != battery_pct || chg != battery_chg) VLOG("battery: %d%%%s\n", pct, chg ? ", charging" : "");
+          battery_pct = pct; battery_chg = chg;
+          nds.io.set_host_battery(pct, chg);   // every time: a loaded state brought its own registers
+        }
+      }
+      update_backlight(menu_over_live);
+      if (leds_live) host_leds.set_low(nds.io.battery_low());
+      update_volume();
+      update_jack();
+      update_clock();
       in.lid = input.lid();
       if (input.fake_mic()) input.fake_mic_frame(mic);
       else {
@@ -4290,19 +5324,17 @@ sdl_ready:
           const double y = (v - dc) * mic_gain;
           v = static_cast<s16>(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
         }
-        // Capture arrives in bursts; queue and hand out a frame at a time,
-        // dropping backlog so a stall doesn't turn into latency.
-        mic_queue.insert(mic_queue.end(), mic_raw.begin(), mic_raw.end());
-        if (mic_queue.size() > mic_per_frame * 4) mic_queue.erase(mic_queue.begin(), mic_queue.end() - mic_per_frame * 2);
-        const size_t take = mic_queue.size() < mic_per_frame ? mic_queue.size() : mic_per_frame;
-        mic.assign(mic_queue.begin(), mic_queue.begin() + take);
-        mic_queue.erase(mic_queue.begin(), mic_queue.begin() + take);
+        // Capture arrives in bursts (1024 samples every other frame from ALSA
+        // on the RG DS Plus); the queue keeps a reserve so every frame gets a
+        // whole frame's worth: the core spreads a short frame across the
+        // frame, playing it slow.
+        mic_queue.frame(mic_raw.data(), mic_raw.size(), mic);
         if (mic_gate > 0 && !mic.empty()) {
           double sq = 0;
           for (s16 v : mic) sq += double(v) * v;
           const double rms = std::sqrt(sq / mic.size());
           mic_floor = rms < mic_floor ? rms : mic_floor + (rms - mic_floor) * 0.002;   // drops at once, creeps up
-          if (rms < mic_floor * mic_gate + 16) std::fill(mic.begin(), mic.end(), 0);
+          if (rms < mic_floor * mic_gate + 16 && nds.io.mic_aux_recent()) std::fill(mic.begin(), mic.end(), 0);
         }
       }
       if (static const bool mic_log = std::getenv("DS_MIC_LOG") != nullptr; mic_log) {
@@ -4310,7 +5342,8 @@ sdl_ready:
         for (s16 v : mic) { msq += double(v) * v; if (std::abs(int(v)) > mpeak) mpeak = std::abs(int(v)); }
         mtotal += static_cast<u32>(mic.size());
         if (++mframes == 60) {
-          std::fprintf(stderr, "[mic] capture: %u samples/60 frames, peak %d, rms %.0f\n", mtotal, mpeak, mtotal ? std::sqrt(msq / mtotal) : 0.0);
+          std::fprintf(stderr, "[mic] capture: %u samples/60 frames, peak %d, rms %.0f, queue %zu (reserve %.0f), %u underruns, gate %s\n", mtotal, mpeak, mtotal ? std::sqrt(msq / mtotal) : 0.0,
+                       mic_queue.level(), mic_queue.target(), mic_queue.underruns(), mic_gate > 0 && nds.io.mic_aux_recent() ? "on" : "off");
           mframes = mtotal = 0; mpeak = 0; msq = 0;
         }
       }
@@ -4386,6 +5419,28 @@ sdl_ready:
     // A screenshot keeps the game's own colours: when the core corrects, it
     // waits for the next drawn frame, copied before the correction.
     if (shot_pending && !shot_raw && nds.gpu.colour_on_cpu()) { nds.gpu.request_raw_frame(); shot_raw = true; }
+    // The 3D merge in the Vulkan present (core/gpu/split3d.h): the GPU
+    // raster's frames reach the panel from its own image, with no readback.
+    // It is how a raster above 1x (video.gpu3d_scale) reaches the panel. At
+    // 1x, where the readback is nearly free, it only costs the present's GPU
+    // time, so there it is off unless DS_MERGE3D=1 asks (=0: never, and a
+    // finer raster shows as its 1x record), or the raster wants it at 1x
+    // (Raster3D::merge_at_1x: Imagination).
+    {
+      static const int merge_env = [] { const char* e = std::getenv("DS_MERGE3D"); return e && *e ? std::atoi(e) != 0 : -1; }();
+      // The raster follows the setting and the windows (rebuilt at its next frame; frames in between show at the old scale).
+      {
+        ds::gpu::Renderer3D& r3 = nds.gpu3d.renderer();
+        const ds::u32 want = gpu3d_scale2_now(gpu3d_scale2, display, display2, dual_window);
+        if (want != gpu3d_scale2_asked) {
+          if (*r3.gpu_api()) warm_gpu3d(r3.aa(), want, paused);
+          gpu3d_scale2_asked = want;
+        }
+        r3.set_gpu_scale2(want);
+      }
+      const bool merge3d = merge_env >= 0 ? merge_env != 0 : nds.gpu3d.renderer().gpu_scale2() > 2 || nds.gpu3d.renderer().gpu_merge_at_1x();
+      nds.gpu.set_split3d_present(merge3d && display.merge3d_ok() && (!dual_window || display2.merge3d_ok()));
+    }
     const bool skipped = nds.gpu.will_skip_frame();
     // Games that render one screen per frame (the other via capture) show one
     // stale screen right after a skip; draw the block through and present its last frame.
@@ -4440,12 +5495,48 @@ sdl_ready:
     const Uint64 t0 = SDL_GetPerformanceCounter();
 #if DSPERATE_NET
     if (lan) lan->process();   // ENet and discovery, once per frame, on this thread
+    // Under DS_VERBOSE, the MP waits every 600 frames of a live session: the
+    // first thing to look at when a game reports a communication error.
+    if (lan && lan->active() && verbose() && nds.frame_count % 600 == 0) {
+      static unsigned last_n = 0, last_to = 0; static double last_ms = 0; static Uint32 last_tick = 0;
+      const Uint32 now_tick = SDL_GetTicks();
+      if (last_tick) {
+        const Uint32 wall = now_tick - last_tick;
+        VLOG("lan pacing: 600 frames in %ums (%.1f fps), %u waits, %.1f ms waiting, %u timeouts (max %.1f ms so far), radios %04x; so far %u stale frames dropped, %u regular kept in a reply round, %u unsent with no radio on\n",
+             wall, wall ? 600000.0 / wall : 0.0, lan->wait_count() - last_n, lan->wait_total_ms() - last_ms,
+             lan->wait_timeouts() - last_to, lan->wait_max_ms(), lan->connected_mask(), lan->stale_drops(), lan->frames_kept(), lan->frames_unsent());
+        {
+          const auto c = lan->take_client_turnaround(); const auto h = lan->take_host_turnaround();
+          if (c.n) VLOG("lan turn-round (client): %u CMDs answered %.2f ms after they arrived, on average (max %.2f)\n", c.n, c.total_us / c.n / 1000, c.max_us / 1000);
+          if (h.n) VLOG("lan turn-round (host): the first reply to %u CMDs came %.2f ms after they were sent, on average (max %.2f)\n", h.n, h.total_us / h.n / 1000, h.max_us / 1000);
+        }
+        if (lan->horizon_on()) VLOG("lan horizon: %u promises sent, %u syncs ran on instead of blocking (so far)\n", lan->horizons_sent(), lan->horizons_used());
+      }
+      last_tick = now_tick;
+      last_n = lan->wait_count(); last_ms = lan->wait_total_ms(); last_to = lan->wait_timeouts();
+    }
     if (slirp) slirp->process();
     // Edge-triggered: the game switching its radio on is when we look too.
     {
       const bool on_air = nds.io.wifi.tx_frames() > 0;
       if (on_air && !radio_was_on && guest_retry_armed && !scanning) begin_guest_scan();
       radio_was_on = on_air;
+      if (join_pending && lan) {
+        if (!lan->joining()) {
+          if (static_cast<Sint32>(SDL_GetTicks() - next_join_ms) >= 0 && !lan->begin_join(lan_name, lan_join))
+            next_join_ms = SDL_GetTicks() + 1000;
+        } else if (const int r = lan->step_join(0); r > 0) {
+          join_pending = false;
+          nds.io.wifi.set_transport(lan.get());
+          net_live = true;
+          take_away_for_session();
+          menu.set_network_session(true);
+          VLOG("lan: joined %s as player %d\n", lan_join, lan->my_id());
+          net_toast(tr("JOINED A SESSION"), lan_join, TOAST_INFO_FRAMES);
+        } else if (r < 0) {
+          next_join_ms = SDL_GetTicks() + 1000;
+        }
+      }
       if (scanning) {
         lan->scan_step();
         if (SDL_GetTicks() - scan_began_ms >= kScanMs) finish_guest_scan();
@@ -4453,15 +5544,19 @@ sdl_ready:
     }
     // LAN session: spread the frame's emulation across its period in 1 ms
     // slices ending just before the pacer's deadline, so a peer's CMD is
-    // answered within a slice.
-    if (lan && !fast) {
+    // answered within a slice. Only while live: a host alone has nobody to answer, and the slices (one
+    // console frame long whatever emu.speed says) would hold it to 100% speed and run up frameskip's debt.
+    if (lan && net_live && !fast) {
       const Uint64 frame_end = std::max(pacer.next(), SDL_GetPerformanceCounter() - static_cast<Uint64>(frame_ns * ticks_per_ns / 2)) + static_cast<Uint64>(frame_ns * ticks_per_ns);
       constexpr u64 slice = ds::ARM9_CLOCK_HZ / 1000;
       constexpr int slices = static_cast<int>(ds::CYCLES_PER_FRAME / slice) + 1;
       for (int k = 1; !nds.run_frame_slice(slice); ++k) {
+        if (lan->horizon_on()) lan->send_horizon(nds.io.wifi.mp_host_us());
         const Uint64 due = frame_end - static_cast<Uint64>(frame_ns * ticks_per_ns * (slices - k) / slices);
         const Uint64 now = SDL_GetPerformanceCounter();
-        if (due > now) { const double ms = (due - now) / (ticks_per_ns * 1e6); if (ms >= 0.5) SDL_Delay(static_cast<Uint32>(ms)); }
+        // The pause sleeps on the session's socket, so a host frame ends it, and there is none while a peer
+        // waits on this console's emulation (LanMp::idle_wait, Wifi::mp_peer_waiting).
+        if (due > now) { const double ms = (due - now) / (ticks_per_ns * 1e6); if (ms >= 0.5 && !nds.io.wifi.mp_peer_waiting() && !lan->host_frame_queued()) lan->idle_wait(ms); }
       }
     } else
 #endif
@@ -4488,6 +5583,35 @@ sdl_ready:
       toasts.push(std::move(t));
     }
 
+    if (!gpu3d_note.empty()) {
+      // video.gpu3d is on and no raster started: the picture is the CPU's, which would otherwise go unsaid.
+      Toast t;
+      t.header = tr("GPU 3D UNAVAILABLE");
+      t.title = tr("DRAWING 3D ON THE CPU");
+      t.detail = std::move(gpu3d_note);   // the raster's own words, in the menu's capitals
+      for (char& c : t.detail) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      t.frames = TOAST_FRAMES;
+      toasts.push(std::move(t));
+      gpu3d_note.clear();
+    }
+    if (!g_save_failed.empty()) {
+      Toast t;
+      t.header = tr("NOT SAVED");
+      t.title = tr(g_save_failed.c_str());
+      t.detail = tr("CHECK THE CARD: FULL OR READ-ONLY?");
+      t.frames = TOAST_FRAMES * 2;
+      toasts.push(std::move(t));
+      g_save_failed.clear();
+    }
+    if (turbo_note) {
+      turbo_note = false;
+      Toast t;
+      t.header = tr("TURBO TIMING");
+      t.title = tr("NOT THE CONSOLE'S SPEED");
+      t.detail = tr("GAMES MAY GLITCH OR HANG");
+      t.frames = TOAST_FRAMES;
+      toasts.push(std::move(t));
+    }
     if (!shortcuts_note.empty()) {
       Toast t;
       t.header = "NAND shortcuts";
@@ -4497,35 +5621,57 @@ sdl_ready:
       shortcuts_note.clear();
     }
     // DSP is not emulated: say so on screen once per start.
+    // A DSi on the fast or turbo timing model: a setting (emu.timing, DS_TIMING) asked for it, or the session
+    // began as a DS and the recompiler has that model built in. Most DSiWare runs on it; some system software
+    // does not (the DSi Sound app hangs on a white screen), so say it once each time the console becomes a DSi.
+    if (const bool off_exact = nds.dsi && std::strcmp(ds::timing_name(), "exact") != 0; off_exact != dsi_timing_warned) {
+      dsi_timing_warned = off_exact;
+      if (off_exact) {
+        std::fprintf(stderr, "dsi: CPU timing is %s, not exact; most DSiWare runs on it, some DSi system apps hang (emu.timing = exact, or leave it unset)\n", ds::timing_name());
+        Toast t;
+        t.header = tr("DSI");
+        t.title = tr("CPU TIMING IS NOT EXACT");   // toast lines hold about 24 characters
+        t.detail = tr("SYSTEM APPS MAY HANG");
+        t.frames = TOAST_FRAMES * 2;
+        toasts.push(std::move(t));
+      }
+    }
     if (nds.dsi_dsp_started != dsp_warned) {
       dsp_warned = nds.dsi_dsp_started;
       if (dsp_warned) {
-        std::fprintf(stderr, "dsi: this title uses the DSi's DSP, which DSperate does not emulate; it will likely not work\n");
+        // Only a DSP program that is not one of the SDK's three gets here: those run at high level, at no cost to speak of.
+        std::fprintf(stderr, "dsi: this title runs a DSP program of its own, on the exact DSP core: far slower than real time on a handheld\n");
         Toast t;
         t.kind = ToastKind::Problem;
-        t.header = "DSi DSP";
-        t.title = "This game likely won't work";
-        t.detail = "The DSP is not emulated";
+        t.header = tr("DSI DSP");
+        t.title = tr("UNKNOWN DSP PROGRAM");   // toast lines hold about 24 characters
+        t.detail = tr("WILL RUN VERY SLOWLY");
         t.frames = TOAST_FRAMES * 2;
         toasts.push(std::move(t));
       }
     }
 
+    if (nds.exit_requested && g_supervised) {
+      // Back to the menu: no `next`, so the supervisor's own command (the menu loader.console names).
+      std::fprintf(stderr, "dsi: the title has left (a soft reset); back to the menu\n");
+      g_exit_code = kExitRelaunch;
+    }
     if (nds.exit_requested) {
-      std::fprintf(stderr, "dsi: the title has left (a soft reset); quitting\n");
+      if (!g_supervised) std::fprintf(stderr, "dsi: the title has left (a soft reset); quitting\n");
       flush_save();
       input.request_quit();
       nds.exit_requested = false;
     }
+    if (nds.power_off && g_supervised) {
+      // The console turned itself off (the DSi Menu's power-off, the DS power line): so does the handheld.
+      std::fprintf(stderr, "power off: by the console\n");
+      nds.power_off = false;
+      g_exit_code = kExitPowerOff;
+      input.request_quit();
+    }
     if (nds.power_off) {
       if (boot_firmware) {
-        std::string err;
-        if (fw_override.empty()) {
-          // DSi mode: nothing is kept (see fw_override)
-        } else if (nds.firmware_override_dirty() && !nds.save_firmware_override(fw_override, err))
-          std::fprintf(stderr, "firmware settings: cannot save %s: %s\n", fw_override.c_str(), err.c_str());
-        else if (nds.firmware_override_dirty())
-          std::fprintf(stderr, "firmware settings: saved to %s\n", fw_override.c_str());
+        save_fw_settings();
         std::fprintf(stderr, "power off: rebooting the firmware\n");
         apply_cheat_changes();
         autosave_now();       // the reset below discards the session
@@ -4546,7 +5692,8 @@ sdl_ready:
 
     const Uint64 t1 = SDL_GetPerformanceCounter();
     if (present) {
-      const bool cursor = input.stylus_visible() && !log.reading();
+      static const bool cursor_env = std::getenv("DS_SHOW_CURSOR") != nullptr;   // debug: the crosshair where the pen rests, with no pad driving it
+      const bool cursor = (input.stylus_visible() && !log.reading()) || cursor_env;
       // Crosshair is drawn in DS pixels, so it shrinks with a small view;
       // scale back up by the reduction so it stays findable.
       int cursor_size = input.stylus_size();
@@ -4564,8 +5711,6 @@ sdl_ready:
       if (fast) fps_text = "FF";
       if (fps_osd) fps_text += (fast ? " " : "") + std::to_string(std::clamp(fps_value, 0, 999));
       const bool fps_field = !fps_text.empty();
-      const u32 flash_alpha = flash_left > 0 ? static_cast<u32>(255 * flash_left / FLASH_FRAMES) : 0;
-      if (flash_left > 0) --flash_left;
       // Overlays follow Layout::primary to stay where the player's
       // looking. Dual window has no primary, so top screen.
       const Disp::Layout& osd_l = display.current_layout();
@@ -4635,15 +5780,6 @@ sdl_ready:
             note(toast_last);
             if (!osd_toasts) toast_last = {};
           }
-          if (flash_alpha) {
-            draw_flash(c, flash_alpha);
-            display.note_canvas_draw_all();
-            ds::sdl::Display::CanvasView cv2;
-            if (dual_window && display2.canvas(cv2)) {
-              draw_flash(ds::sdl::Canvas{cv2.px, cv2.pitch, cv2.w, cv2.h}, flash_alpha);
-              display2.note_canvas_draw_all();
-            }
-          }
         } else if (target[osd_screen].px) {
           const auto tgt_canvas = [](const ds::sdl::Display::Target& t) {
             return ds::sdl::Canvas{t.px, t.pitch, t.xrun ? static_cast<int>(t.xrun[ds::SCREEN_W]) : static_cast<int>(ds::SCREEN_W), static_cast<int>(t.h)};
@@ -4653,36 +5789,79 @@ sdl_ready:
           if (fps_field) draw_label(c, fps_text.c_str(), true);
           if (menu_over_live) menu.draw(c);
           if (osd_toasts) draw_toast_on(c);
-          if (flash_alpha) for (int i = 0; i < 2; ++i) if (target[i].px) draw_flash(tgt_canvas(target[i]), flash_alpha);
         }
         display.present();
         if (dual_window) display2.present();
       } else {
-        // The edge cut (core/gpu/edge_cut.h): video.aa = enhanced on the GPU
-        // raster cuts 3D edges at panel density in the Vulkan present (the RGA
-        // cannot) instead of drawing with 4x MSAA, which plain video.aa keeps:
-        // the cut's GPU frame is cheaper, but its edge plane costs the
-        // emulation thread (edge_line, the compositor's and capture's edge
-        // words) ~5 ms a frame in Golden Sun: Dark Dawn. The CPU raster shows
-        // the hardware's blend, its accurate AA. DS_EDGE_CUT=0 keeps MSAA;
-        // DS_EDGE_CUT=1 cuts with plain video.aa too, and the CPU raster's
-        // edges (the reference the GPU's are checked against). Takes effect
-        // from the next frame.
-        // Chunky cells are no edges to cut: no edge plane while they are drawn.
-        nds.gpu.set_edge_export(!display.source_chunky() && edge_cut_wanted(nds, display, display2, dual_window, nds.gpu3d.renderer().gpu_active()));
-        ds::sdl::EdgePlanes edges;
-        if (nds.gpu.edge_export() && !at_src)
-          for (int s = 0; s < 2; ++s) { edges.plane[s] = nds.gpu.edge_plane(s); edges.rows[s] = nds.gpu.edge_rows(s); edges.frame[s] = nds.gpu.framebuffer(s); }
+        // The 3D merge: a frame the core split (set_split3d_present, below
+        // the frame loop's top) goes to the present with the raster's image
+        // of its 3D layer. Where this frame cannot be merged there after all
+        // (something is drawn into the screen here, the layout changed, the
+        // image is gone), the CPU merges it now from the record.
+        // The crosshair goes on the overlay plane where the bottom screen's
+        // window has one (the Vulkan present), at the panel's resolution,
+        // as the labels and notices do: the screen under it stays the
+        // core's own frame, and its 3D the raster's image.
+        ds::sdl::Display& cursor_win = dual_window && display2.only_screen() == 1 ? display2 : display;
+        ds::sdl::Display::CanvasView ccv{};
+        ds::frontend::Rect crect{};
+        const bool cursor_on_canvas = cursor && !at_src && cursor_win.vk_present() && cursor_win.screen_rect(1, crect) && crect.w > 0 && crect.h > 0 &&
+                                      cursor_win.canvas(ccv) && crect.x >= 0 && crect.y >= 0 && crect.x + crect.w <= ccv.w && crect.y + crect.h <= ccv.h && crect.w < 65536;
+        // The frame goes to the present thread from the core's own buffers (Gpu::hand_frame), once per frame.
+        static const bool hand_on = !(std::getenv("DS_HAND_FRAME") && std::getenv("DS_HAND_FRAME")[0] == '0');
+        static ds::u64 handed_frame = ~ds::u64{0};
+        const bool will_async = hand_on && !std::getenv("DS_PRESENT_SYNC") && display.async_present() && (!dual_window || display2.async_present());
+        if (will_async && handed_frame != nds.frame_count) { nds.gpu.hand_frame(); handed_frame = nds.frame_count; }
+        const ds::u32* const core_fb[2] = {nds.gpu.framebuffer(0), nds.gpu.framebuffer(1)};
+        ds::sdl::Merge3D merge;
+        {
+          const bool osd_drawn = (slot_osd || fps_field || toasts.on() || menu_over_live) && !display.canvas_capable();
+          const bool windows_ok = !at_src && display.merge3d_ok() && (!dual_window || display2.merge3d_ok());
+          static const bool check = std::getenv("DS_MERGE3D_CHECK") != nullptr;
+          ds::gpu::Gpu::Split3DScreen sf[2];
+          bool have[2] = {nds.gpu.split3d_screen(0, &sf[0]), nds.gpu.split3d_screen(1, &sf[1])};
+          bool resolve = false;
+          for (int s = 0; s < 2; ++s) {
+            if (!have[s]) continue;
+            ds::gpu::Layer3D layer;
+            const bool drawn_over = (cursor && s == 1 && !cursor_on_canvas) || (osd_drawn && osd_screen == s);
+            const bool have_layer = windows_ok && !drawn_over && nds.gpu3d.renderer().gpu_layer(sf[s].gen, &layer);
+            ++(!windows_ok ? merge_stat.windows : drawn_over ? merge_stat.drawn_over : !have_layer ? (sf[s].live ? merge_stat.gone_live : merge_stat.gone_shown) : sf[s].live ? merge_stat.live : merge_stat.shown);
+            if (!have_layer) {
+              // A screen showing a capture is whole as it is (the 1x picture); this frame's 3D has to be merged in.
+              resolve |= sf[s].live;
+              continue;
+            }
+            ds::sdl::Merge3D::Screen& m = merge.s[s];
+            m.words = sf[s].words; m.coords = sf[s].coords; m.lines = sf[s].lines; m.scrolled = sf[s].scrolled;
+            m.view = layer.view; m.scale2 = layer.scale2; m.wait = layer.wait; m.gen = layer.gen; m.drawn = layer.drawn; m.live = sf[s].live;
+            m.later = layer.later; m.job = layer.job; m.from = layer.from;
+            if (check && layer.scale2 == 2) { merge_expect[s].resize(ds::SCREEN_W * ds::SCREEN_H); nds.gpu.merge_split3d(s, merge_expect[s].data()); m.expect = merge_expect[s].data(); }
+          }
+          if (resolve) nds.gpu.resolve_split3d();
+          static const bool nogpu = std::getenv("DS_MERGE3D_NOGPU") != nullptr;   // debug: the split's CPU side alone (the picture lacks its 3D)
+          if (nogpu) merge = ds::sdl::Merge3D{};
+        }
         const u32* fb[2] = {nds.gpu.framebuffer(0), nds.gpu.framebuffer(1)};
         if (at_src)   // each screen from the window that shows it
           for (int s = 0; s < 2; ++s) fb[s] = (dual_window && display2.only_screen() == s ? display2 : display).source_frame(s);
-        if (cursor) {
+        if (cursor_on_canvas) {
+          static u16 run[ds::SCREEN_W + 1];   // blit_rect reads the view's width from the last entry
+          run[ds::SCREEN_W] = static_cast<u16>(crect.w);
+          draw_cursor(CursorDst{ccv.px + static_cast<size_t>(crect.y) * ccv.pitch + crect.x, ccv.pitch, static_cast<u32>(crect.h), run}, input.stylus_x(), input.stylus_y(), cursor_size);
+          // What it covered: the arms and their outline, in DS pixels, as the view scales them.
+          const int ext = 3 * std::max(1, cursor_size) + std::max(1, cursor_size) + 2;
+          const int x0 = std::max(0, input.stylus_x() - ext), x1 = std::min<int>(ds::SCREEN_W, input.stylus_x() + ext + 1);
+          const int y0 = std::max(0, input.stylus_y() - ext), y1 = std::min<int>(ds::SCREEN_H, input.stylus_y() + ext + 1);
+          if (x1 > x0 && y1 > y0)
+            cursor_win.note_canvas_draw(crect.x + crect.w * x0 / static_cast<int>(ds::SCREEN_W), crect.y + crect.h * y0 / static_cast<int>(ds::SCREEN_H),
+                                        crect.w * x1 / static_cast<int>(ds::SCREEN_W) - crect.w * x0 / static_cast<int>(ds::SCREEN_W), crect.h * y1 / static_cast<int>(ds::SCREEN_H) - crect.h * y0 / static_cast<int>(ds::SCREEN_H));
+        } else if (cursor) {
           std::memcpy(cursor_fb.data(), fb[1], cursor_fb.size() * 4);
           draw_cursor(CursorDst{cursor_fb.data(), ds::SCREEN_W, ds::SCREEN_H, nullptr}, input.stylus_x(), input.stylus_y(), cursor_size);
           fb[1] = cursor_fb.data();
         }
-        // Overlay layer where there is one: labels go on the panel's own
-        // pixels. Flash stays below: on the overlay it'd upload every frame.
+        // Overlay layer where there is one: labels go on the panel's own pixels.
         ds::sdl::Display::CanvasView ocv;
         const bool want_osd = slot_osd || fps_field || osd_toasts || menu_over_live;
         const bool osd_on_canvas = display.canvas_capable() && want_osd && display.canvas(ocv);
@@ -4704,18 +5883,14 @@ sdl_ready:
           if (menu_over_live) menu.draw(od);
           fb[osd_screen] = osd_fb.data();
         }
-        // Last: a screen still pointing at the GPU's own buffer is copied out first.
-        if (flash_alpha) for (int i = 0; i < 2; ++i) {
-          if (fb[i] == nds.gpu.framebuffer(i)) { std::memcpy(flash_fb[i].data(), fb[i], flash_fb[i].size() * 4); fb[i] = flash_fb[i].data(); }
-          draw_flash(ds_canvas(const_cast<u32*>(fb[i])), flash_alpha);
-        }
         // A GPU present goes to the present thread on the aux core
         // (present_thread.h); DS_PRESENT_SYNC=1 keeps it here.
         static const bool present_sync = std::getenv("DS_PRESENT_SYNC") != nullptr;
 
-        if (!present_sync && display.gpu_present() && (!dual_window || display2.gpu_present())) {
+        if (!present_sync && display.async_present() && (!dual_window || display2.async_present())) {
           ds::sdl::Display* const ds_[2] = {&display, &display2};
-          ds::sdl::Display::draw_async(ds_, dual_window ? 2 : 1, fb, &edges);
+          const bool held[2] = {will_async && fb[0] == core_fb[0], will_async && fb[1] == core_fb[1]};
+          ds::sdl::Display::draw_async(ds_, dual_window ? 2 : 1, fb, &merge, held);
         } else {
           // Pinned (thread layout), the emulation thread presents here as a
           // normal task: the kernel work a present queues on this core (a
@@ -4740,8 +5915,8 @@ sdl_ready:
           } else {
             ds::sdl::latlog::post(fb);
             if (pacer.lock_engaged()) vlock.posted(ds::sdl::VblankClock::now_ns());
-            display.draw(fb, &edges);
-            if (dual_window) display2.draw(fb, &edges);
+            display.draw(fb, &merge);
+            if (dual_window) display2.draw(fb, &merge);
             if (pacer.lock_engaged()) vlock.swapped(lock_frame, ds::sdl::VblankClock::now_ns());
           }
           if (drop_rt) sched_setscheduler(0, rt_pol, &rt_sp);
@@ -4752,13 +5927,25 @@ sdl_ready:
     audio.push(nds, fast || limiter_off);
     if (shot_pending && present && (!shot_raw || nds.gpu.raw_frame_ready())) {
       shot_pending = false;
+      bool shot_ok = false;
       if (shot_raw) {
         const u32* raw[2] = {nds.gpu.raw_frame(0), nds.gpu.raw_frame(1)};
-        screenshot(nds, session.shots_dir, display.current_layout(), raw);
+        shot_ok = screenshot(nds, session.shots_dir, display.current_layout(), raw);
         nds.gpu.release_raw_frame();
         shot_raw = false;
-      } else screenshot(nds, session.shots_dir, display.current_layout());
-      flash_left = FLASH_FRAMES;   // from the next frame: this one is already on the panel and in the file
+      } else shot_ok = screenshot(nds, session.shots_dir, display.current_layout());
+      // A notice instead of the old white flash: it is drawn on the overlay
+      // from the next frame, so neither this file nor the game's picture has it.
+      static u64 shot_toast_frame = 0;   // one notice at a time: a burst of shots shows one
+      if (shot_notice && (shot_toast_frame == 0 || nds.frame_count - shot_toast_frame >= static_cast<u64>(TOAST_SHOT_FRAMES))) {
+        shot_toast_frame = nds.frame_count;
+        Toast t;
+        t.header = tr("SCREENSHOT");
+        t.title = shot_ok ? tr("SAVED") : tr("COULD NOT BE SAVED");
+        t.frames = TOAST_SHOT_FRAMES;
+        toasts.push(std::move(t));
+      }
+      shot_notice = false;
     }
     if (pause_pending && present) {
       pause_pending = false;
@@ -4809,7 +5996,9 @@ sdl_ready:
     emu_ticks += t1 - t0;
     draw_ticks += t2 - t1;
     draw_ticks_total += t2 - t1;
-    if (static_cast<long>(frames) >= stats_from) {
+    stats_frame = static_cast<long>(frames) >= stats_from;
+    if (stats_frame && !shown_started) { shown_started = true; display.shown_reset(); display2.shown_reset(); }
+    if (stats_frame) {
       frame_ms.push_back(static_cast<double>(t1 - t0) * ticks_to_ms);
       work_ms.push_back(static_cast<double>(t2 - t0) * ticks_to_ms);
       // DS_FRAME_SERIES=<path>: "emu work start end" per frame in run order:
@@ -4867,7 +6056,10 @@ sdl_ready:
     // rather than multiplying (ff_speed is a multiple of real time). 0 uncaps.
     const double scale = fast && ff_speed > 0 ? std::max(base_scale, static_cast<double>(ff_speed)) : base_scale;
     if ((fast && ff_speed <= 0) || limiter_off) pacer.reset();   // unthrottled: do not bank the time it gains
-    else pacer.wait(scale);
+    else {
+      pacer.wait(scale);
+      if (stats_frame) { late_ms.push_back(pacer.last_late_ms()); const double lost = pacer.last_lost_ms(); late_lost += lost; late_slips += lost > 0; }
+    }
 
     pace_ticks += SDL_GetPerformanceCounter() - t3;
     fps_pace_ticks += SDL_GetPerformanceCounter() - t3;
@@ -4897,7 +6089,7 @@ sdl_ready:
     rt_budget.nap();
     if (frames == 1) mark("first frame presented");
     // DS_SHOT_AT=N: a screenshot after frame N, for offscreen/replay runs.
-    if (static const long shot_at = [] { const char* v = std::getenv("DS_SHOT_AT"); return v ? std::atol(v) : -1L; }(); shot_at >= 0 && frames == static_cast<u64>(shot_at)) shot_pending = true;
+    if (static const long shot_at = [] { const char* v = std::getenv("DS_SHOT_AT"); return v ? std::atol(v) : -1L; }(); shot_at >= 0 && frames == static_cast<u64>(shot_at)) { shot_pending = true; shot_notice = true; }
     // DS_LAUNCH_AT=<frame>:<path>: start that game at that frame, as the picker would.
     if (static const char* la = std::getenv("DS_LAUNCH_AT"); la && std::strchr(la, ':') && frames == std::strtoull(la, nullptr, 10)) launch_game(std::strchr(la, ':') + 1);
     if (nds.cart && nds.cart->sram_dirty()) {
@@ -4915,6 +6107,10 @@ sdl_ready:
     if (nds.slot2 && nds.slot2->rumble_events() != rumble_seen) {
       rumble_seen = nds.slot2->rumble_events();
       input.rumble(cfg.num("slot2.rumble_strength", 100), 40);
+    }
+    if (nds.fw_writes != fw_saved_writes) {   // the firmware's own settings menu, or DSi System Settings
+      if (nds.fw_writes != fw_writes_seen) { fw_writes_seen = nds.fw_writes; fw_quiet_since = frames; }
+      else if (frames - fw_quiet_since >= 60) save_fw_settings();
     }
     if (dsi_mode && nds.dsi_nand.writes != nand_exported) {
       if (nds.dsi_nand.writes != nand_writes_seen) { nand_writes_seen = nds.dsi_nand.writes; nand_quiet_since = frames; }
@@ -4971,8 +6167,10 @@ sdl_ready:
     if (top) display.draw_picture(top, w, h);
   }
 #endif
-  autosave_now();
   flush_save();
+  rom_ahead.stop();
+  save_rom_record();
+  autosave_now();
   mark("saved");
   discard_session_cache();
   // Not after a DSiWare session: nothing a DSi title wrote belongs beside the DS firmware.
@@ -5022,6 +6220,22 @@ sdl_ready:
     // frame actually is. Only worth reading with --no-vsync (with vsync
     // the present blocks and the tail pins to the refresh).
     ds::frame_report(work_ms, "work");
+    // What the two series above cannot say: whether a frame over its budget cost anything. The pacer's deadlines
+    // run on, so a long frame after a short one is still in time; and the display tier says what the panel showed.
+    ds::pacing_report(late_ms, late_lost, late_slips);
+    {
+      const ds::sdl::Display* const ds2[2] = {&display, &display2};
+      for (int i = 0; i < 2; ++i) {
+        const ds::sdl::ScanoutOut::Shown s = ds2[i]->shown();
+        if (!s.known) { if (i == 0) std::fprintf(stderr, "shown: this display tier does not say what reached the panel\n"); continue; }
+        if (!(s.shown + s.dropped)) continue;
+        // The console's 59.83 frames a second on a faster panel leave a refresh without a new frame now and then.
+        const double due = s.refresh_hz > 0 ? static_cast<double>(s.shown) * std::max(0.0, s.refresh_hz * ds::kFrameBudgetMs / 1000.0 - 1.0) : 0.0;
+        std::fprintf(stderr, "shown (window %d): %llu of %llu frames reached the panel, %llu never did; %llu refreshes showed a frame again (%.0f are due at %.2f Hz); %llu more frames were the picture already shown and not presented\n",
+                     i, static_cast<unsigned long long>(s.shown), static_cast<unsigned long long>(s.shown + s.dropped), static_cast<unsigned long long>(s.dropped),
+                     static_cast<unsigned long long>(s.repeats), due, s.refresh_hz, static_cast<unsigned long long>(s.skipped));
+      }
+    }
     ds::prof::frame_breakdown(frame_ms);
     if (!frame_ms.empty())
       std::fprintf(stderr, "  (emulation only; excluded: present %.1f ms, pacing %.1f ms total over %zu frames)\n",
@@ -5037,6 +6251,10 @@ sdl_ready:
   log.close();
   ds::prof::report();
   lid.close();
+  host_backlight.close();
+  host_leds.close();
+  volume_keys.close();
+  headphone_jack.close();
   mic_alsa.close();
   input.close();
   audio.close();
@@ -5059,9 +6277,26 @@ int main(int argc, char** argv) {
   // backtrace needs stay in.
   if (FILE* f = std::fopen("/proc/self/coredump_filter", "w")) { std::fputs("0x31", f); std::fclose(f); }
 #endif
+  if (const char* v = std::getenv("OSPERATE"); v && !std::strcmp(v, "1") && std::getenv("OSPERATE_RUN")) g_supervised = true;
+  if (const char* c = std::getenv("OSPERATE_CONTROL"); g_supervised && c && *c) {
+    g_control = std::atoi(c);
+    fcntl(g_control, F_SETFD, FD_CLOEXEC);   // not into a restart's process, nor the shaders' helpers
+  }
   const int rc = run(argc, argv);
+  if (g_supervised && rc == 0) {
+    if (g_restart) {
+      std::vector<std::string> args = g_restart_args;
+      if (args.empty()) args.assign(argv, argv + argc);
+      write_next_command(args);   // or none: the supervisor's own command, the menu
+      return kExitRelaunch;
+    }
+    return g_exit_code;
+  }
   if (g_restart && rc == 0) {
-    execv("/proc/self/exe", argv);
+    std::vector<char*> args;
+    for (std::string& a : g_restart_args) args.push_back(a.data());
+    args.push_back(nullptr);
+    execv("/proc/self/exe", g_restart_args.empty() ? argv : args.data());
     std::perror("reset: exec");
     return 1;
   }

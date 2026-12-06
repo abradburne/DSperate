@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // DSperate - Nintendo DS emulator. Copyright (C) 2026 DSperate contributors.
 #pragma once
+#include "core/spu/output_filter.h"
 #include "core/spu/spu.h"
 
 #include <SDL2/SDL.h>
+#include <string>
 #include <vector>
 
 namespace ds { struct NDS; }
@@ -22,6 +24,15 @@ public:
   u32  rate() const { return rate_; }
   void close();
   bool active() const { return dev_ != 0; }
+  // Closes the output and opens it on `alsa_pcm` (an ALSA PCM name, for SDL's ALSA driver; empty: its default),
+  // keeping a pause: the handheld's headphone jack moving the sound from one sound card to another. A device that
+  // will not open is retried as a lost one is.
+  bool reopen(const std::string& alsa_pcm);
+  // The output closed while the handheld sleeps, and opened again on the same device after. A stream left open
+  // through a suspend is unmuted by ASoC's resume before its bit clock runs again, and the RG DS Plus's speaker
+  // amps then fail every start (aw88166: "pll check failed") until the stream is recovered.
+  void close_for_sleep();
+  void open_after_sleep();
 
   // Drains the SPU ring into the queue. With `drop`, whole frames are
   // discarded once the queue is at target depth (fast forward), or once it
@@ -75,8 +86,15 @@ public:
   const Stats& stats() const { return stats_; }
   void reset_stats() { stats_ = Stats{}; }
 
+  // audio.hw_filter: the console's output stage (spu/output_filter.h) instead of the plain linear resampler, the
+  // DS's or the DSi's by the machine running. The 10-bit half is the core's (Spu::set_ten_bit).
+  void set_hw_filter(bool on) { if (on != hw_filter_) { hw_filter_ = on; filter_.reset(); } }
+  bool hw_filter() const { return hw_filter_; }
+
   void set_volume(int percent);   // 0..100
   int  volume() const { return volume_; }
+  // On top of the volume: the console's own, as a Q16 factor (65536: unity). OSperate's volume keys.
+  void set_gain_q16(u32 g) { gain_q16_ = g > 65536 ? 65536 : g; }
   void set_muted(bool m) { muted_ = m; }
   bool muted() const { return muted_; }
   void pause(bool p);       // stop the device and drop what is queued
@@ -100,6 +118,11 @@ private:
   static constexpr double DRC_CLAMP = 0.005;     // +/- 0.5 %
   static constexpr double DRC_SMOOTH = 1.0 / 32.0;   // depth EMA, ~0.5 s
   SDL_AudioDeviceID dev_ = 0, cap_ = 0;
+  // The output device went away under us (a Bluetooth or USB sink, HDMI unplugged, the daemon restarted): SDL stops
+  // the device and nothing queued is ever played. push() notices, closes it and tries the default device again
+  // about once a second until one opens.
+  bool lost_ = false, native_rate_ = true, quiet_open_ = false, paused_ = false, slept_ = false;
+  u32  lost_retry_ = 0;
   std::vector<s16> mic_;
   u32 frame_bytes_ = 0;
   u32 dev_samples_ = 0;     // got.samples: the device's own period
@@ -108,6 +131,8 @@ private:
   s16 prev_l_ = 0, prev_r_ = 0;   // resampler state: previous input frame
   u32 phase_ = 0;                // output phase within the input step, 16.16
   std::vector<s16> out_;
+  bool hw_filter_ = false;
+  spu::OutputFilter filter_;
   bool over_ = false;    // queue not being consumed; dropping until back at target
   void apply_target_ms(double ms);
   // Raises the queue by inserting silence at a moment it's already dry, since
@@ -133,6 +158,7 @@ private:
   double trim_ = 0.0;    // controller's correction, as a fraction of the nominal rate
   double in_rate_ = 0.0;   // SPU's real rate (32728.5 on DS; not integral), 0 until first push
   int  volume_ = 100;
+  u32  gain_q16_ = 65536;
   bool muted_ = false;
 };
 

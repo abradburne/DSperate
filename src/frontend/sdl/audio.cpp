@@ -11,6 +11,7 @@
 namespace ds::sdl {
 
 bool Audio::open(bool native_rate) {
+  native_rate_ = native_rate;
   dbg_auto_ = std::getenv("DS_AUDIO_AUTO") != nullptr;   // log every buffer-size decision
   SDL_AudioSpec want{}, got{};
   want.freq = static_cast<int>(spu::Spu::SAMPLE_RATE);
@@ -34,17 +35,40 @@ bool Audio::open(bool native_rate) {
   want.samples = 2048;      // queue granularity only (no callback); fewer, larger device writes
   want.callback = nullptr;
   dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &got, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
-  if (!dev_) { std::fprintf(stderr, "audio: %s (continuing without sound)\n", SDL_GetError()); return false; }
+  if (!dev_) { if (!quiet_open_) std::fprintf(stderr, "audio: %s (continuing without sound)\n", SDL_GetError()); return false; }
   rate_ = got.freq > 0 ? static_cast<u32>(got.freq) : spu::Spu::SAMPLE_RATE;
   dev_samples_ = got.samples;
   frame_bytes_ = static_cast<u32>(static_cast<u64>(rate_) * 4 * CYCLES_PER_FRAME / ARM9_CLOCK_HZ);
   prev_l_ = prev_r_ = 0; phase_ = 0;
   stats_ = Stats{};
-  SDL_PauseAudioDevice(dev_, 0);
+  SDL_PauseAudioDevice(dev_, paused_ ? 1 : 0);
   std::fprintf(stderr, "audio: %s driver, %d Hz, %d channels, %u-sample buffer (%.2f frames)\n",
                SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
                got.freq, got.channels, got.samples, device_buffer_frames());
   return true;
+}
+
+bool Audio::reopen(const std::string& alsa_pcm) {
+  if (dev_) { SDL_CloseAudioDevice(dev_); dev_ = 0; }
+  // SDL's ALSA driver opens AUDIODEV when asked for the default device.
+  if (alsa_pcm.empty()) unsetenv("AUDIODEV");
+  else setenv("AUDIODEV", alsa_pcm.c_str(), 1);
+  depth_ = -1.0; trim_ = 0.0; over_ = false;
+  lost_ = !open(native_rate_);
+  lost_retry_ = 0;
+  return !lost_;
+}
+
+void Audio::close_for_sleep() {
+  slept_ = dev_ != 0;
+  if (dev_) { SDL_CloseAudioDevice(dev_); dev_ = 0; }
+}
+
+void Audio::open_after_sleep() {
+  if (!slept_) return;
+  slept_ = false;
+  const char* pcm = std::getenv("AUDIODEV");   // the headphone jack's choice, as reopen() left it
+  reopen(pcm ? pcm : "");
 }
 
 void Audio::close() {
@@ -85,6 +109,19 @@ const std::vector<s16>& Audio::capture() {
 void Audio::push(NDS& nds, bool drop) {
   in_rate_ = nds.spu.output_rate_hz();   // live: a DSi title can move it to 47.6 kHz via SNDEXCNT
 
+  // A device SDL has stopped is one that was removed (we never stop ours; a pause reads as paused).
+  if (dev_ && SDL_GetAudioDeviceStatus(dev_) == SDL_AUDIO_STOPPED) {
+    std::fprintf(stderr, "audio: the output device is gone; waiting for one\n");
+    SDL_CloseAudioDevice(dev_); dev_ = 0;
+    lost_ = true; lost_retry_ = 0; depth_ = -1;
+  }
+  if (!dev_ && lost_ && ++lost_retry_ >= 60) {
+    lost_retry_ = 0;
+    quiet_open_ = true;
+    if (open(native_rate_)) lost_ = false;
+    quiet_open_ = false;
+  }
+
   // Measure before queueing: depth is what's left to play, not plus this frame.
   if (dev_) {
     const u32 queued = SDL_GetQueuedAudioSize(dev_);
@@ -122,27 +159,32 @@ void Audio::push(NDS& nds, bool drop) {
     // Always resampled, even at matching rates, since the trim is applied
     // here. Step is input frames per output frame, 16.16.
     const double ratio = in_rate_ / rate_ * speed_ * (1.0 + trim_);
-    const u32 step = static_cast<u32>(ratio * 65536.0 + 0.5);
-    out_.resize((static_cast<size_t>(n / ratio) + 2) * 2);
     size_t m = 0;
-    for (size_t i = 0; i < n; ++i) {
-      const s16 cl = buf[i * 2], cr = buf[i * 2 + 1];
-      while (phase_ < 0x10000) {
-        const u32 f = phase_;
-        if ((m + 1) * 2 > out_.size()) out_.resize(out_.size() * 2);
-        out_[m * 2]     = static_cast<s16>(prev_l_ + (((cl - prev_l_) * static_cast<s32>(f)) >> 16));
-        out_[m * 2 + 1] = static_cast<s16>(prev_r_ + (((cr - prev_r_) * static_cast<s32>(f)) >> 16));
-        ++m;
-        phase_ += step;
+    if (hw_filter_) {
+      out_.clear();
+      m = filter_.process(nds.dsi ? spu::OutputFilter::Model::Dsi : spu::OutputFilter::Model::Ds, buf, n, ratio, rate_, out_);
+    } else {
+      const u32 step = static_cast<u32>(ratio * 65536.0 + 0.5);
+      out_.resize((static_cast<size_t>(n / ratio) + 2) * 2);
+      for (size_t i = 0; i < n; ++i) {
+        const s16 cl = buf[i * 2], cr = buf[i * 2 + 1];
+        while (phase_ < 0x10000) {
+          const u32 f = phase_;
+          if ((m + 1) * 2 > out_.size()) out_.resize(out_.size() * 2);
+          out_[m * 2]     = static_cast<s16>(prev_l_ + (((cl - prev_l_) * static_cast<s32>(f)) >> 16));
+          out_[m * 2 + 1] = static_cast<s16>(prev_r_ + (((cr - prev_r_) * static_cast<s32>(f)) >> 16));
+          ++m;
+          phase_ += step;
+        }
+        phase_ -= 0x10000;
+        prev_l_ = cl; prev_r_ = cr;
       }
-      phase_ -= 0x10000;
-      prev_l_ = cl; prev_r_ = cr;
     }
     s16* out = out_.data();
     if (muted_) std::memset(out, 0, m * 4);
-    else if (volume_ != 100) {
-      const int g = volume_ * 256 / 100;
-      for (size_t i = 0; i < m * 2; ++i) out[i] = static_cast<s16>((out[i] * g) >> 8);
+    else if (volume_ != 100 || gain_q16_ != 65536) {
+      const s32 g = static_cast<s32>(static_cast<u64>(gain_q16_) * volume_ / 100);   // Q16
+      for (size_t i = 0; i < m * 2; ++i) out[i] = static_cast<s16>((out[i] * g) >> 16);
     }
     SDL_QueueAudio(dev_, out, static_cast<u32>(m * 4));
   }
@@ -221,6 +263,7 @@ void Audio::set_volume(int percent) {
 }
 
 void Audio::pause(bool p) {
+  paused_ = p;
   if (!dev_) return;
   SDL_PauseAudioDevice(dev_, p ? 1 : 0);
   if (p) { SDL_ClearQueuedAudio(dev_); over_ = false; depth_ = -1.0; trim_ = 0.0; }

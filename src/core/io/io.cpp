@@ -52,9 +52,10 @@ void Io::reset() {
   powcnt1 = 0; powcnt2 = 0; math = MathUnit{};
   sleeping = false; sleep_frame_cycles = 0;
   keyinput = 0x03FF; extkeyin = 0x007F; keycnt[0] = keycnt[1] = 0;
-  exmemcnt = 0x6000; rcnt = 0; wifiwaitcnt = 0;   // boot2's ARM7 spins on these bits
+  exmemcnt = 0x6000; exmemcnt7 = 0; rcnt = 0; wifiwaitcnt = 0;   // boot2's ARM7 spins on these bits
   spicnt = 0; spidata = 0; spi_ready_at = 0; spi_busy_ = false; spi_flag_mode_ = false;
-  spi_fw = SpiFirmware{}; spi_tsc = SpiTouch{}; spi_pm = SpiPower{};
+  spi_fw = SpiFirmware{}; spi_tsc = SpiTouch{}; spi_pm = SpiPower{}; spi_pm.regs[4] = 0x40;   // backlight register: external power absent
+  apply_host_battery(false);
   mic_ = nullptr; mic_count_ = 0; mic_start_ = 0;
   rtc = Rtc{};
   if (rtc_host_clock_) rtc_seed();
@@ -85,6 +86,7 @@ void Io::update_irq(Cpu cpu) {
 void Io::request_irq2(u32 bit) { dsi.if2 |= 1u << bit; update_irq(Cpu::ARM7); }
 
 void Io::request_irq(Cpu cpu, u32 bit) {
+  if (nds_.spu.cap_lazy()) nds_.spu.catch_up();
   CpuIo& c = cpu_io[ci(cpu)];
   // A level source (GX FIFO) re-requests every poll; skip the redundant
   // recompute when the bit's already set and the CPU is running.
@@ -218,7 +220,10 @@ u16 Io::timer_value(Cpu cpu, int idx) {
   u64 elapsed = (nds_.sched.now() - t.start_time) >> 1;   // 33 MHz system clock
   u64 ticks = elapsed >> t.prescaler_shift();
   u64 v = t.counter + ticks;
-  return static_cast<u16>(v);   // overflow handling happens in the event
+  // Past an overflow the event has not serviced yet (a read later in the same
+  // slice): the count has already gone round from the reload value.
+  if (v > 0xFFFF) v = t.reload + (v - 0x10000) % (0x10000u - t.reload);
+  return static_cast<u16>(v);
 }
 
 void Io::timer_schedule(Cpu cpu, int idx) {
@@ -230,6 +235,25 @@ void Io::timer_schedule(Cpu cpu, int idx) {
   nds_.sched.schedule(id, t.start_time + cycles, timer_event, (static_cast<u32>(cpu) << 2) | idx);   // from the sample point, exact
 }
 
+// See mic_tim_streak_ (io.h).
+bool Io::mic_idle_gate(int idx) {
+  static const u32 every = [] {
+    const char* e = std::getenv("DS_MIC_IDLE");   // 0: every interrupt is delivered; N: one in N while the microphone is silent
+    if (!e) return MIC_IDLE_EVERY;
+    const int v = std::atoi(e);
+    return v >= 2 && v <= 255 ? static_cast<u32>(v) : 0u;
+  }();
+  if (!every || !g_fast_timing || nds_.dsi) return true;
+  if (mic_count_ != 0) { mic_tim_skip_[idx] = 0; mic_tim_irq_at_[idx] = nds_.sched.event_time(); return true; }   // input: full rate at once
+  if (mic_tim_skip_[idx]) { --mic_tim_skip_[idx]; return false; }
+  // Did the handler of this timer's last delivered interrupt read the microphone? A read shortly after it counts.
+  const bool sampled = mic_conv_new_ && mic_conv_at_ >= mic_tim_irq_at_[idx] && mic_conv_at_ - mic_tim_irq_at_[idx] < 8192;
+  if (sampled) { mic_conv_new_ = false; if (mic_tim_streak_[idx] < 255) ++mic_tim_streak_[idx]; } else mic_tim_streak_[idx] = 0;
+  mic_tim_irq_at_[idx] = nds_.sched.event_time();
+  if (mic_tim_streak_[idx] >= MIC_IDLE_STREAK) mic_tim_skip_[idx] = static_cast<u8>(every - 1);
+  return true;
+}
+
 void Io::timer_overflow(Cpu cpu, int idx) {
   Timer& t = cpu_io[ci(cpu)].timers[idx];
   t.counter = t.reload;
@@ -239,7 +263,7 @@ void Io::timer_overflow(Cpu cpu, int idx) {
   if (dbg && dbg_left > 0 && cpu == Cpu::ARM7) { --dbg_left;
     std::fprintf(stderr, "[state] arm7 timer%d overflow at %llu (now %llu) control %04x reload %04x\n", idx,
                  (unsigned long long)t.start_time, (unsigned long long)nds_.sched.now(), t.control, t.reload); }
-  if (t.control & 0x40) request_irq(cpu, IRQ_TIMER0 + idx);
+  if ((t.control & 0x40) && (cpu == Cpu::ARM9 || mic_idle_gate(idx))) request_irq(cpu, IRQ_TIMER0 + idx);
   if (idx < 3) {
     Timer& n = cpu_io[ci(cpu)].timers[idx + 1];
     if (n.running() && n.count_up()) {
@@ -295,17 +319,23 @@ u8 Io::spi_transfer(u8 value) {
   case 0: {                                             // power management
     SpiPower& p = spi_pm;
     if (!p.hold) { p.hold = true; p.cmd = value; p.pos = 1; p.data = 0; return 0; }
-    const u32 reg = p.cmd & 0x7F;
-    if (p.cmd & 0x80) p.data = (reg < 8) ? p.regs[reg] : 0;
+    if (p.pos++ != 1) { p.data = 0; return 0; }   // one data byte a transfer
+    // Five registers, mirrored through the index's low three bits, each with
+    // its own writable bits (melonDS PowerMan). The DSi's 0x10 is apart.
+    static constexpr u8 writable[8] = {0x7F, 0x00, 0x01, 0x03, 0x0F, 0, 0, 0};
+    const u32 full = p.cmd & 0x7F, reg = full & 7;
+    if (p.cmd & 0x80) p.data = p.regs[reg];
     else {
-      if (reg < 8) p.regs[reg] = value;
-      if (reg == 0 && (value & 0x40)) nds_.power_off = true;   // system power line; frontend decides what it means
+      if (!(nds_.dsi && full == 0x10)) p.regs[reg] = static_cast<u8>((p.regs[reg] & ~writable[reg]) | (value & writable[reg]));
+      if (reg == 0 && full != 0x10 && (value & 0x40)) nds_.power_off = true;   // system power line; frontend decides what it means
       // DSi register 0x10 bit 0: reset. A DS-mode title's only way back to
       // the DSi Menu (no I2C reset access); same soft reset as bptwl_write.
-      if (reg == 0x10 && (value & 0x01) && nds_.dsi) {
+      if (full == 0x10 && (value & 0x01) && nds_.dsi) {
         nds_.dsi_soft_reset_pending = true;
         nds_.cpu(Cpu::ARM7).halted = true;
       }
+      static const bool pm_log = std::getenv("DS_PM_LOG") != nullptr;   // every power chip write (backlights: reg 0 bits 2-3)
+      if (pm_log) std::fprintf(stderr, "[pm] reg %02x = %02x -> %02x (frame %llu)\n", full, value, p.regs[reg], (unsigned long long)nds_.frame_count);
       static const bool log = std::getenv("DS_MIC_LOG") != nullptr;
       if (log && (reg == 2 || reg == 3)) std::fprintf(stderr, "[mic] PMIC reg %u = %02x (frame %llu)\n", reg, value, (unsigned long long)nds_.frame_count);
       p.data = 0;
@@ -359,29 +389,28 @@ u8 Io::spi_transfer(u8 value) {
   case 2: {                                             // touchscreen
     SpiTouch& t = spi_tsc;
     if (nds_.dsi && t.dsi_mode) return dsi_tsc_transfer(value);
+    // The byte that comes back belongs to the conversion already under way
+    // (bits 11:5, then 4:0 << 3, then zeros), also when this byte starts the
+    // next one: drivers chain conversions that way and read the low byte of
+    // one sample while sending the next control byte (melonDS TSC::Write).
+    const u8 out = t.pos == 1 ? static_cast<u8>(t.sample >> 5) : t.pos == 2 ? static_cast<u8>((t.sample << 3) & 0xF8) : 0;
     if (value & 0x80) {                                 // control byte
-      t.cmd = value; t.pos = 0;
-      const u32 channel = (value >> 4) & 7;
-      u16 sample = 0;
-      switch (channel) {
+      t.cmd = value;
+      u16 sample;
+      switch ((value >> 4) & 7) {
       case 1: sample = t.y; break;        // Y
       case 5: sample = t.x; break;        // X
       case 6: sample = mic_sample(); break;   // AUX: the microphone
-      default: sample = 0; break;
+      default: sample = 0xFFF; break;     // temperature, battery: nothing wired
       }
       // Bit 3 selects an 8-bit conversion (one byte less per sample, used by
-      // mic sampling loops). Result stream starts one clock after the
-      // control byte, MSB first: 12-bit = 11..5 then 4..0<<3, 8-bit = 7..1
-      // then bit 0<<7.
-      if (value & 0x08) sample = static_cast<u16>((sample >> 4) << 4);
+      // mic sampling loops): the low four bits are not converted.
+      if (value & 0x08) sample = static_cast<u16>(sample & 0x0FF0);
       t.sample = sample;
-      t.data = static_cast<u8>(t.sample >> 5);          // first byte: bits 11:5
+      t.data = static_cast<u8>(t.sample >> 5);
       t.pos = 1;
-      return 0;
-    }
-    if (t.pos == 1) { t.pos = 2; return t.data; }
-    t.pos = 0;
-    return static_cast<u8>((t.sample << 3) & 0xF8);
+    } else if (t.pos && t.pos < 3) ++t.pos;
+    return out;
   }
   default:
     return 0;
@@ -523,8 +552,14 @@ void Io::set_mic(const s16* samples, size_t count) {
 // AUX sits behind the PMIC mic amplifier: register 3 bits 0-1 pick the gain
 // (x20/40/80/160); frontend samples assumed at x20, scaled/clipped like the
 // ADC would. Register 2 bit 0 (amplifier enable) not honoured.
+bool Io::mic_aux_recent() const {
+  const u64 now = nds_.sched.now();
+  return mic_conv_at_ != 0 && now >= mic_conv_at_ && now - mic_conv_at_ < 2 * CYCLES_PER_FRAME;
+}
+
 u16 Io::mic_sample() const {
   mic_used_ = true;
+  mic_conv_at_ = nds_.sched.now(); mic_conv_new_ = true;
   static const bool log = std::getenv("DS_MIC_LOG") != nullptr;
   if (log) {
     static u64 reads = 0, last_frame = 0; static int peak = 0;
@@ -560,6 +595,26 @@ void Io::update_key_irq() {
 
 void Io::spi_release() {
   spi_pm.hold = false; spi_fw.hold = false; spi_fw.addr = 0; spi_tsc.pos = 0; spi_tsc.dsi_pos = 0;
+}
+
+u32 Io::romctrl_read_poll(Cpu cpu) {
+  cart_catch_up();
+  const u32 v = cart.romctrl;
+  // Waiting for a word: a read transfer under way, no DRQ, the word clock lazy (no DMA event) and not stalled.
+  if ((v & 0xC0800000u) != 0x80000000u || cart.event_armed || cart.late || cart.transfer_pos >= cart.transfer_len || nds_.dsi) { cart_poll_streak_ = 0; return v; }
+  static const bool off = std::getenv("DS_CART_POLL_SKIP") && std::getenv("DS_CART_POLL_SKIP")[0] == '0';
+  if (++cart_poll_streak_ >= CART_POLL_STREAK && !off && nds_.sched.idle_skip_enabled()) {
+    CpuContext& c = nds_.cpu(cpu);
+    const u64 now = nds_.sched.now();
+    if (nds_.sched.running() == &c && c.hot.cycle_budget > 0 && cart.next_word_at > now) {
+      // ARM9 cycles until the word, in the poller's own cycles, capped at the slice (see spicnt_read_arm7).
+      const u64 rem9 = cart.next_word_at - now;
+      const u64 own = cpu == Cpu::ARM9 ? rem9 : (rem9 + 1) / 2;
+      const s32 charge = own > static_cast<u64>(c.hot.cycle_budget) ? c.hot.cycle_budget : static_cast<s32>(own);
+      c.hot.cycle_budget -= charge;
+    }
+  }
+  return v;
 }
 
 u16 Io::spicnt_read_arm7() {
@@ -605,7 +660,17 @@ static int from_bcd(u8 v) { return (v >> 4) * 10 + (v & 0x0F); }
 static void rtc_ev(NDS& nds, u32) { nds.io.rtc_event(); }
 
 void Io::rtc_seed() {
-  const std::time_t t = std::time(nullptr);
+  Rtc& r = rtc;
+  r.status1 = 0x02;      // 24-hour mode, not power-lost
+  rtc_seed_time();
+  r.ticking = true;
+  r.next_tick = nds_.sched.now() + ARM9_CLOCK_HZ;
+  nds_.sched.schedule(EventId::Rtc, r.next_tick, rtc_ev, 0);
+}
+
+// The date and time alone, from the host's local time plus the offset the console's own clock settings left.
+void Io::rtc_seed_time() {
+  const std::time_t t = std::time(nullptr) + static_cast<std::time_t>(rtc_offset_s_);
   std::tm lt{};
 #if defined(_WIN32)
   localtime_s(&lt, &t);
@@ -617,13 +682,35 @@ void Io::rtc_seed() {
   r.datetime[1] = to_bcd(lt.tm_mon + 1);
   r.datetime[2] = to_bcd(lt.tm_mday);
   r.datetime[3] = static_cast<u8>(lt.tm_wday);  // 0 = Sunday
-  r.datetime[4] = to_bcd(lt.tm_hour);   // always 24-hour (status1 bit 1)
+  // In the chip's own mode (status 1 bit 1): 24-hour with the PM flag set
+  // from noon, or 0-11 with the flag.
+  if (r.status1 & 0x02) r.datetime[4] = static_cast<u8>(to_bcd(lt.tm_hour) | (lt.tm_hour >= 12 ? 0x40 : 0));
+  else r.datetime[4] = static_cast<u8>(to_bcd(lt.tm_hour % 12) | (lt.tm_hour >= 12 ? 0x40 : 0));
   r.datetime[5] = to_bcd(lt.tm_min);
   r.datetime[6] = to_bcd(std::min(lt.tm_sec, 59));   // no leap seconds on this chip
-  r.status1 = 0x02;      // 24-hour mode, not power-lost
-  r.ticking = true;
-  r.next_tick = nds_.sched.now() + ARM9_CLOCK_HZ;
-  nds_.sched.schedule(EventId::Rtc, r.next_tick, rtc_ev, 0);
+}
+
+s64 Io::rtc_offset_now() const {
+  // The chip's date and time and the host's local time, both as plain calendar seconds (no zone): their difference.
+  const Rtc& r = rtc;
+  std::tm g{};
+  g.tm_year = 100 + from_bcd(r.datetime[0]);
+  g.tm_mon = from_bcd(r.datetime[1] & 0x1F) - 1;
+  g.tm_mday = from_bcd(r.datetime[2] & 0x3F);
+  int hour = from_bcd(static_cast<u8>(r.datetime[4] & 0x3F));
+  if (!(r.status1 & 0x02) && (r.datetime[4] & 0x40)) hour += 12;   // 12-hour mode: the PM flag
+  g.tm_hour = hour;
+  g.tm_min = from_bcd(r.datetime[5] & 0x7F);
+  g.tm_sec = from_bcd(r.datetime[6] & 0x7F);
+  const std::time_t now = std::time(nullptr);
+  std::tm lt{};
+#if defined(_WIN32)
+  localtime_s(&lt, &now);
+  return static_cast<s64>(_mkgmtime(&g)) - static_cast<s64>(_mkgmtime(&lt));
+#else
+  localtime_r(&now, &lt);
+  return static_cast<s64>(timegm(&g)) - static_cast<s64>(timegm(&lt));
+#endif
 }
 
 void Io::start_rtc_clock() {
@@ -631,20 +718,74 @@ void Io::start_rtc_clock() {
   rtc_seed();
 }
 
+// The chip's two interrupt outputs, after melonDS RTC::ProcessIRQ. Both reach
+// the ARM7 as IRQ 7 when RCNT routes the pin there. The clock here steps in
+// whole seconds, so the per-minute and alarm interrupts are exact to the
+// second; the selected-frequency steady interrupt and the 32 kHz output (INT1
+// modes 1, 5 and 8-15), which need the 32768 Hz count, are not produced.
+void Io::rtc_set_irq(u8 line) {
+  Rtc& r = rtc;
+  const u8 old = r.irq_flag;
+  r.irq_flag |= line;
+  r.status1 |= line;
+  if (!(old & 0x30) && (r.irq_flag & 0x30) && (rcnt & 0xC100) == 0x8100) request_irq(Cpu::ARM7, IRQ_RTC);
+}
+
+void Io::rtc_process_irq(int type) {
+  Rtc& r = rtc;
+  const auto alarm = [&r](const u8* a) {
+    bool hit = true;
+    if (a[0] & 0x80) hit = hit && (a[0] & 0x07) == r.datetime[3];
+    if (a[1] & 0x80) hit = hit && (a[1] & 0x7F) == r.datetime[4];
+    if (a[2] & 0x80) hit = hit && (a[2] & 0x7F) == r.datetime[5];
+    return hit;
+  };
+  const bool minute = type == 0 || (type == 2 && (r.irq_flag & 0x01));
+  switch (r.status2 & 0x0F) {
+  case 0x0: if (type == 2) r.irq_flag &= ~0x10; break;
+  case 0x2: case 0x6: if (minute) rtc_set_irq(0x10); break;                      // per-minute edge
+  case 0x3:                                                                      // per-minute steady, low for 30 s
+    if (minute) rtc_set_irq(0x10);
+    else if (type == 1 && r.datetime[6] == 0x30) r.irq_flag &= ~0x10;
+    break;
+  case 0x7:                                                                      // per-minute steady, a 7.8 ms pulse: over by the next second
+    if (minute) rtc_set_irq(0x10);
+    else if (type == 1) r.irq_flag &= ~0x10;
+    break;
+  case 0x4: if (type == 0) { if (alarm(r.alarm1)) rtc_set_irq(0x10); else r.irq_flag &= ~0x10; } break;
+  default: break;
+  }
+  if (r.status2 & 0x40) { if (type == 0) { if (alarm(r.alarm2)) rtc_set_irq(0x20); else r.irq_flag &= ~0x20; } }
+  else if (type == 2) r.irq_flag &= ~0x20;
+}
+
 // One second of carry, field-by-field rather than via time_t: a game's own
 // (possibly invalid) date must still advance.
 void Io::rtc_tick() {
   Rtc& r = rtc;
   int sec = from_bcd(r.datetime[6]) + 1;
-  if (sec < 60) { r.datetime[6] = to_bcd(sec); return; }
+  if (sec < 60) { r.datetime[6] = to_bcd(sec); rtc_process_irq(1); return; }
   r.datetime[6] = 0;
+  rtc_carry_minute();
+  r.irq_flag |= 0x01;
+  rtc_process_irq(0);
+}
+
+void Io::rtc_carry_minute() {
+  Rtc& r = rtc;
   int min = from_bcd(r.datetime[5]) + 1;
   if (min < 60) { r.datetime[5] = to_bcd(min); return; }
   r.datetime[5] = 0;
-  const u8 pm = r.datetime[4] & 0x40;
+  u8 pm = r.datetime[4] & 0x40;
   int hour = from_bcd(static_cast<u8>(r.datetime[4] & 0x3F)) + 1;
-  if (hour < 24) { r.datetime[4] = static_cast<u8>(to_bcd(hour) | pm); return; }
-  r.datetime[4] = pm;
+  if (r.status1 & 0x02) {   // 24-hour mode: the flag follows the hour
+    if (hour < 24) { r.datetime[4] = static_cast<u8>(to_bcd(hour) | (hour >= 12 ? 0x40 : 0)); return; }
+    r.datetime[4] = 0;
+  } else {                  // 12-hour mode: 0-11 twice, the day turns after PM
+    if (hour < 12) { r.datetime[4] = static_cast<u8>(to_bcd(hour) | pm); return; }
+    r.datetime[4] = pm ^ 0x40;
+    if (!pm) return;
+  }
   r.datetime[3] = static_cast<u8>((r.datetime[3] + 1) % 7);
   const int year = from_bcd(r.datetime[0]), month = from_bcd(r.datetime[1]);
   // Two-digit years (2000-2099): every year divisible by 4 is a leap year.
@@ -711,18 +852,33 @@ void Io::rtc_cmd_write(u8 v) {
   switch (r.cmd & 0x70) {
   case 0x00:
     if (pos == 1) {
-      if (v & 1) { r.status1 = 0; r.status2 = 0; std::memset(r.datetime, 0, 7); r.datetime[1] = r.datetime[2] = 1; }
+      const u8 old = r.status1;
+      if (v & 1) { r.status1 = 0; r.status2 = 0; r.irq_flag = 0; std::memset(r.datetime, 0, 7); r.datetime[1] = r.datetime[2] = 1; }
       r.status1 = (r.status1 & 0xF0) | (v & 0x0E);
+      if ((r.status1 ^ old) & 0x02) {   // 12/24-hour mode changed: the hour is rewritten in the new one
+        int hour = from_bcd(static_cast<u8>(r.datetime[4] & 0x3F));
+        const bool pm = r.datetime[4] & 0x40;
+        if (r.status1 & 0x02) { if (pm && hour < 12) hour += 12; if (hour > 23) hour = 23; r.datetime[4] = static_cast<u8>(to_bcd(hour) | (hour >= 12 ? 0x40 : 0)); }
+        else { const bool late = hour >= 12; if (late) hour -= 12; if (hour > 11) hour = 11; r.datetime[4] = static_cast<u8>(to_bcd(hour) | (late ? 0x40 : 0)); }
+      }
     }
     break;
-  case 0x40: if (pos == 1) r.status2 = v; break;
-  case 0x20: if (pos >= 1 && pos <= 7) r.datetime[pos - 1] = v; break;
-  case 0x60: if (pos >= 1 && pos <= 3) r.datetime[3 + pos] = v; break;
+  case 0x40: if (pos == 1) { r.status2 = v; rtc_process_irq(2); } break;
+  case 0x20: if (pos >= 1 && pos <= 7) { r.datetime[pos - 1] = v; if (pos == 5) rtc_hour_written(); if (pos == 7) ++rtc_sets_; } break;
+  case 0x60: if (pos >= 1 && pos <= 3) { r.datetime[3 + pos] = v; if (pos == 1) rtc_hour_written(); if (pos == 3) ++rtc_sets_; } break;
   case 0x10: if (r.status2 & 0x04) { if (pos >= 1 && pos <= 3) r.alarm1[pos - 1] = v; } else if (pos == 1) r.alarm1[2] = v; break;
   case 0x50: if (pos >= 1 && pos <= 3) r.alarm2[pos - 1] = v; break;
   case 0x30: if (pos == 1) r.clock_adjust = v; break;
   case 0x70: if (pos == 1) r.free_reg = v; break;
   }
+}
+
+// 24-hour mode keeps the PM flag itself: set from noon, whatever was written.
+void Io::rtc_hour_written() {
+  Rtc& r = rtc;
+  if (!(r.status1 & 0x02)) return;
+  const u8 hour = r.datetime[4] & 0x3F;
+  r.datetime[4] = static_cast<u8>(hour | (hour >= 0x12 ? 0x40 : 0));
 }
 
 void Io::rtc_byte_in(u8 v) {
@@ -793,9 +949,12 @@ void Io::cart_write_romctrl(u32 value) {
   static const bool drop_gaps = std::getenv("DS_CART_GAPS") && std::getenv("DS_CART_GAPS")[0] == '0';
   if (g_fast_timing && drop_gaps) cmddelay = 8;
   cart.event_armed = false;
-  if (cart.romctrl & (1u << 30)) {            // write direction: not supported; end after the command
-    nds_.sched.schedule(EventId::Cart, nds_.sched.now() + 2 * xfer * cmddelay, cart_ev, 0);
-    cart.event_armed = true;
+  if ((cart.romctrl & (1u << 30)) && bytes) {
+    // Write direction (a NAND cart's page data): the words come from the CPU
+    // through ROMDATA, and DRQ asks for each. They are passed on as they are
+    // written (cart_write_data); the bus clock between them is not modelled.
+    cart.romctrl |= 0x00800000u;
+    if (cart_dma_armed()) { nds_.dma.check(Cpu::ARM9, dma::MODE9_CART); nds_.dma.check(Cpu::ARM7, dma::MODE7_CART); }
     return;
   }
   if (bytes == 0) {
@@ -854,6 +1013,7 @@ void Io::cart_schedule_receive(u64 from) {
 // transfer stalls (`late`) and resumes from the read that makes room.
 void Io::cart_catch_up_slow() {
   if (cart.event_armed || cart.late) return;
+  if (cart.romctrl & (1u << 30)) return;   // write direction: nothing arrives
   while (cart.transfer_pos < cart.transfer_len && cart.fifo_count < 2 && nds_.sched.now() >= cart.next_word_at)
     cart_receive_word(cart.next_word_at);
   if (!cart.event_armed && !cart.late && cart.transfer_pos < cart.transfer_len && cart_dma_armed()) {   // a DMA armed mid-transfer takes over
@@ -863,7 +1023,7 @@ void Io::cart_catch_up_slow() {
 }
 
 void Io::cart_receive_word(u64 at) {
-  cart.fifo[(cart.fifo_head + cart.fifo_count) & 1] = nds_.cart ? nds_.cart->command_receive() : 0;
+  cart.fifo[(cart.fifo_head + cart.fifo_count) & 1] = nds_.cart ? nds_.cart->command_receive() : 0xFFFFFFFFu;   // an empty slot floats high
   cart.fifo_count++;
   cart.transfer_pos += 4;
   cart.romctrl |= 0x00800000u;                 // DRQ
@@ -884,6 +1044,19 @@ void Io::cart_end_transfer() {
 void Io::cart_event(u32 param) {
   cart.event_armed = false;
   if (param == 0) cart_end_transfer(); else cart_receive_word(nds_.dsi ? nds_.sched.event_base7() : nds_.sched.now());   // DSi: from ARM7's clock
+}
+
+// ROMDATA written during a write-direction transfer. As on the hardware, the
+// word moves on when its top byte is written.
+void Io::cart_write_data(u32 value, u32 mask) {
+  if (!(cart.romctrl & (1u << 30)) || !(cart.romctrl & 0x80000000u) || cart.transfer_pos >= cart.transfer_len) return;
+  cart.fifo[0] = (cart.fifo[0] & ~mask) | (value & mask);
+  if (!(mask & 0xFF000000u)) return;
+  if (nds_.cart) nds_.cart->command_transmit(cart.fifo[0]);
+  cart.transfer_pos += 4;
+  if (cart.transfer_pos < cart.transfer_len) return;   // DRQ stays up for the next word
+  cart.romctrl &= ~0x00800000u;
+  cart_end_transfer();
 }
 
 u32 Io::cart_read_data() {
@@ -1014,6 +1187,7 @@ bool Io::census_env_on() { return g_ioc.on; }
 u32 Io::read(Cpu cpu, u32 addr, u32 width) {
   if (prof::census && g_ioc.on) g_ioc.rd[cpu == Cpu::ARM9 ? 0 : 1][addr]++;
   if (cpu == Cpu::ARM7 && (addr & ~3u) != 0x040001C0) spi_poll_streak_ = 0;
+  if (addr != 0x040001A4 || width != 32) cart_poll_streak_ = 0;
   if (nds_.dsi && (addr & 0xFFFFF000) == 0x04004000) return dsi_read(cpu, addr, width);
   if (!io_unowned(addr - 0x04000000)) {
     if (cpu == Cpu::ARM9 && gpu::Gpu3D::owns_reg(addr)) return nds_.gpu3d.read(addr, width);
@@ -1027,6 +1201,12 @@ u32 Io::read(Cpu cpu, u32 addr, u32 width) {
 
 void Io::write(Cpu cpu, u32 addr, u32 width, u32 value) {
   if (prof::census && g_ioc.on) g_ioc.wr[cpu == Cpu::ARM9 ? 0 : 1][addr]++;
+  cart_poll_streak_ = 0;
+  if ((addr & ~3u) == 0x04100010) {   // ROMDATA, write direction
+    const u32 sh = 8 * (addr & 3);
+    cart_write_data(value << sh, (width == 32 ? 0xFFFFFFFFu : width == 16 ? 0xFFFFu : 0xFFu) << sh);
+    return;
+  }
   if (cpu == Cpu::ARM7) spi_poll_streak_ = 0;
   if (nds_.dsi && (addr & 0xFFFFF000) == 0x04004000) { dsi_write(cpu, addr, width, value); return; }
   if (!io_unowned(addr - 0x04000000)) {
@@ -1055,7 +1235,7 @@ Io::Special Io::read32_special(Cpu cpu, u32 addr) {
   case 0x82: return {c.ime, true};
   case 0x84: return {c.ie, true};
   case 0x85: return {c.if_, true};
-  case 0x69: cart_catch_up(); return {cart.romctrl, true};
+  case 0x69: return {romctrl_read_poll(cpu), true};
   case 0xa0: return {divcnt_read(), true};
   case 0xa4: return {static_cast<u32>(math.div_num), true};
   case 0xa5: return {static_cast<u32>(math.div_num >> 32), true};
@@ -1119,15 +1299,20 @@ u32 Io::read16(Cpu cpu, u32 addr) {
   case 0xc2: return ipc_fifo_cnt_read(cpu);
   case 0xd0: return cart.auxspicnt;
   case 0xd1: return cart.auxspidata;
+  case 0xd2: cart_catch_up(); return static_cast<u16>(cart.romctrl);          // ROMCTRL by halves (the 32-bit path is read32_special)
+  case 0xd3: cart_catch_up(); return static_cast<u16>(cart.romctrl >> 16);
   case 0xd4: case 0xd5: case 0xd6: case 0xd7: {
     const u32 i = addr - 0x040001A8; return static_cast<u16>(cart.cmd[i] | (cart.cmd[i + 1] << 8));
   }
   case 0xe0: return a9 ? 0 : spicnt_read_arm7();
   case 0xe1: return a9 ? 0 : spidata;
-  case 0x102: return exmemcnt;
+  case 0x102: return a9 ? exmemcnt : static_cast<u16>((exmemcnt & 0xFF80) | exmemcnt7);
   case 0x103: return (!a9 && (powcnt2 & 2)) ? wifiwaitcnt : 0;
   case 0x5d: case 0x63: case 0x69: case 0x6f: return static_cast<u16>(nds_.dma.read_cnt(cpu, (addr - 0x040000BA) / 12) >> 16);
   case 0x5c: case 0x62: case 0x68: case 0x6e: return static_cast<u16>(nds_.dma.read_cnt(cpu, (addr - 0x040000B8) / 12));
+  // DMA fill by halves: a 16-bit DMA from 0x040000EC (the SDK's MI_DmaFill16) reads its value here.
+  case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
+    return static_cast<u16>(c.dma_fill[(addr - 0x040000E0) / 4] >> (8 * (addr & 2)));
   case 0x104: return static_cast<u16>(c.ime);
   case 0x108: return static_cast<u16>(c.ie);
   case 0x109: return static_cast<u16>(c.ie >> 16);
@@ -1159,6 +1344,11 @@ void Io::write16(Cpu cpu, u32 addr, u16 value) {
   if (!a9 && addr >= 0x04800000 && addr < 0x04810000) { if (powcnt2 & 2) wifi.write16(addr, value); return; }
   switch ((addr - 0x04000000u) >> 1) {   // dense index: GCC emits a jump table
   case 0x2: dispstat[ci(cpu)] = (dispstat[ci(cpu)] & 0x0047) | (value & 0xFFB8); return;   // bit 6 (DSi LCD init flag) is read-only, never set on a DS
+  case 0x3: {   // VCOUNT: honoured only while the current line is 202..212 (GBATEK), from the next scanline
+    const u16 line = static_cast<u16>(value & 0x1FF);
+    if (nds_.gpu.line() >= 202 && nds_.gpu.line() <= 212 && line < 263) nds_.gpu.request_vcount(line);
+    return;
+  }
   case 0x80: case 0x82: case 0x84: case 0x86: c.timers[(addr - 0x04000100) / 4].reload = value; return;
   case 0x81: case 0x83: case 0x85: case 0x87: timer_write_control(cpu, (addr - 0x04000102) / 4, value); return;
   case 0x99: keycnt[ci(cpu)] = value; update_key_irq(); return;
@@ -1173,6 +1363,8 @@ void Io::write16(Cpu cpu, u32 addr, u16 value) {
     }
     cart.auxspicnt = (cart.auxspicnt & 0x0080) | (value & 0xE043);
     return;
+  case 0xd2: cart_write_romctrl((cart.romctrl & 0xFFFF0000u) | value); return;   // ROMCTRL by halves, as melonDS
+  case 0xd3: cart_write_romctrl((cart.romctrl & 0x0000FFFFu) | (static_cast<u32>(value) << 16)); return;
   case 0xd1: {
     if (!(cart.auxspicnt & 0x8000) || !(cart.auxspicnt & 0x2000)) return;
     const bool hold = cart.auxspicnt & 0x0040;
@@ -1188,11 +1380,12 @@ void Io::write16(Cpu cpu, u32 addr, u16 value) {
     return;
   case 0xe1: if (!a9) spi_write_data(static_cast<u8>(value)); return;
   case 0x102: {
-    const u16 old = exmemcnt;
+    const u16 old = exmemcnt_slot2();
     // DSi has one more ARM9 bit, 10: which CPU the second card slot answers.
     const u16 rw9 = nds_.dsi ? 0x8CFF : 0x88FF;
-    exmemcnt = a9 ? ((exmemcnt & 0x6000) | (value & rw9)) : ((exmemcnt & 0xFF80) | (value & 0x007F));
-    if ((old ^ exmemcnt) & 0xFF) nds_.bus.update_gba_slot_timings();
+    if (a9) exmemcnt = (exmemcnt & 0x6000) | (value & rw9);
+    else exmemcnt7 = value & 0x7F;
+    if ((old ^ exmemcnt_slot2()) & 0xFF) nds_.bus.update_gba_slot_timings();
     return;
   }
   case 0xd4: case 0xd5: case 0xd6: case 0xd7: {
@@ -1214,6 +1407,10 @@ void Io::write16(Cpu cpu, u32 addr, u16 value) {
   case 0x5a: case 0x5b: case 0x60: case 0x61: case 0x66: case 0x67: case 0x6c: case 0x6d: {
     const int i = (addr - 0x040000B4) / 12; const u32 old = nds_.dma.read_dst(cpu, i);
     nds_.dma.write_dst(cpu, i, ((addr - 0x040000B4) % 12) ? ((old & 0x0000FFFF) | (static_cast<u32>(value) << 16)) : ((old & 0xFFFF0000) | value)); return;
+  }
+  case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: {   // DMA fill by halves
+    u32& f = c.dma_fill[(addr - 0x040000E0) / 4];
+    f = (addr & 2) ? ((f & 0x0000FFFF) | (static_cast<u32>(value) << 16)) : ((f & 0xFFFF0000) | value); return;
   }
   case 0x104: c.ime = value & 1; update_irq(cpu); return;
   case 0x108: c.ie = (c.ie & 0xFFFF0000) | value; update_irq(cpu); return;
@@ -1299,9 +1496,18 @@ void Io::write8(Cpu cpu, u32 addr, u8 value) {
   if (!a9 && addr == 0x04000138) { rtc_write(value, true); return; }
   if (!a9 && addr == 0x04000139) { rtc_write(static_cast<u16>((rtc.io & 0xFF) | (value << 8)), false); return; }
   if (!a9 && addr == 0x040001C2) { spi_write_data(value); return; }
+  // IF acknowledges the bits written as ones: only this byte's, not what the other byte reads back.
+  if ((addr & ~3u) == 0x04000214 || (addr & ~1u) == 0x0400021C) { write16(cpu, addr & ~1u, static_cast<u16>((addr & 1) ? value << 8 : value)); return; }
+  // A timer's reload is write-only (the address reads the counter): the other byte is the reload's own.
+  if (addr >= 0x04000100 && addr < 0x04000110 && !(addr & 2)) {
+    u16& reload = cpu_io[ci(cpu)].timers[(addr - 0x04000100) / 4].reload;
+    reload = (addr & 1) ? static_cast<u16>((reload & 0x00FF) | (value << 8)) : static_cast<u16>((reload & 0xFF00) | value);
+    return;
+  }
   // Generic byte write: read-modify-write the halfword.
   const u32 base = addr & ~1u;
   u16 cur = read16(cpu, base);
+  if (addr == 0x04000184) cur &= ~0x4000;   // IPCFIFOCNT: the error flag is acknowledged by a one written to it, in the other byte
   if (addr & 1) cur = static_cast<u16>((cur & 0x00FF) | (value << 8)); else cur = static_cast<u16>((cur & 0xFF00) | value);
   write16(cpu, base, cur);
 }
@@ -1314,6 +1520,7 @@ void Io::write8(Cpu cpu, u32 addr, u8 value) {
 void Io::bptwl_reset() {
   dsi.i2c_cnt = dsi.i2c_data = dsi.i2c_device = 0;
   dsi.bptwl_pos = 0xFFFFFFFF;
+  bptwl_power_down_ = bptwl_power_shut_ = false;
   u8* r = dsi.bptwl_regs;
   std::memset(r, 0x5A, 0x100);
   r[0x00] = 0x33; r[0x01] = 0x00; r[0x02] = 0x50;
@@ -1322,11 +1529,99 @@ void Io::bptwl_reset() {
   r[0x12] = 0x00;                 // IRQ mode
   r[0x20] = 0x8F; r[0x21] = 0x07; // battery: charging, full
   r[0x30] = 0x13; r[0x31] = 0x00; // camera power
-  r[0x40] = 0x1F;                 // volume
-  r[0x41] = 0x04;                 // backlight
+  r[0x40] = dsi_volume_;          // volume: the level the console last had
+  r[0x41] = dsi_backlight_;       // backlight: the level the console last had
   r[0x60] = 0x00; r[0x61] = 0x01; r[0x62] = 0x50; r[0x63] = 0x00;
   for (u32 i = 0x70; i <= 0x77; ++i) r[i] = 0x00;   // 0x70 = boot flag
   r[0x80] = 0x10; r[0x81] = 0x64;
+  apply_host_battery(false);
+}
+
+Io::Backlight Io::backlight() const {
+  Backlight b;
+  b.upper = spi_pm.regs[0] & 0x08;
+  b.lower = spi_pm.regs[0] & 0x04;
+  if (nds_.dsi) b.level = (dsi.bptwl_regs[0x41] > 4 ? 4 : dsi.bptwl_regs[0x41]) + 1;
+  else {
+    static constexpr int kLite[4] = {1, 2, 4, 5};
+    b.level = kLite[spi_pm.regs[4] & 3];
+  }
+  return b;
+}
+
+void Io::set_backlight_level(int level) {
+  dsi_backlight_ = static_cast<u8>((level < 1 ? 1 : level > 5 ? 5 : level) - 1);
+  dsi.bptwl_regs[0x41] = dsi_backlight_;
+}
+
+void Io::set_host_battery(int percent, bool charging) {
+  host_battery_ = percent < 0 ? -1 : percent > 100 ? 100 : percent;
+  host_charging_ = charging;
+  apply_host_battery(true);
+}
+
+void Io::apply_host_battery(bool live) {
+  // The BPTWL's six levels (melonDS DSi_BPTWL): full, three quarters, half,
+  // low, almost empty, critical.
+  u8 level = 0x0F;
+  bool charging = true;
+  if (host_battery_ >= 0) {
+    const int p = host_battery_;
+    level = p >= 80 ? 0x0F : p >= 55 ? 0x0B : p >= 30 ? 0x07 : p >= 12 ? 0x03 : p >= 5 ? 0x01 : 0x00;
+    charging = host_charging_;
+  }
+  spi_pm.regs[1] = level <= 0x03 ? 0x01 : 0x00;   // DS: battery low (the power LED turns red)
+  u8& r = dsi.bptwl_regs[0x20];
+  const u8 was = r & 0x0F;
+  r = static_cast<u8>((charging ? 0x80 : 0x00) | level);
+  if (live && nds_.dsi && level <= 0x01 && level < was) bptwl_irq(level ? 0x20 : 0x10);   // battery low / empty
+}
+
+void Io::bptwl_irq(u8 flags) {
+  dsi.bptwl_regs[0x10] |= flags & 0x7B;
+  if (dsi.bptwl_regs[0x12] & 0x01) request_irq2(IRQ2_BPTWL);
+}
+
+void Io::set_dsi_volume(int level) {
+  dsi_volume_ = static_cast<u8>(level < 0 ? 0 : level > 31 ? 31 : level);
+  dsi.bptwl_regs[0x40] = dsi_volume_;
+}
+
+int Io::volume_step(int level, bool up) {
+  // The 32 volume steps as the keys walk them (melonDS's tables, read off the hardware).
+  static constexpr u8 down_to[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x03, 0x04, 0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x0A,
+                                     0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A};
+  static constexpr u8 up_to[32]   = {0x02, 0x03, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+                                     0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F};
+  return (up ? up_to : down_to)[level & 0x1F];
+}
+
+void Io::dsi_volume_button(bool up) {
+  if (!nds_.dsi) return;
+  set_dsi_volume(volume_step(dsi_volume(), up));
+  bptwl_irq(0x40);
+}
+
+void Io::dsi_power_button(bool down) {
+  if (!nds_.dsi) return;
+  const bool irq_mode = dsi.bptwl_regs[0x12] & 0x01;
+  const u64 now = nds_.sched.now();
+  const u64 held = bptwl_power_down_ ? now - bptwl_power_since_ : 0;
+  if (down) {
+    if (!bptwl_power_down_) { bptwl_power_down_ = true; bptwl_power_shut_ = false; bptwl_power_since_ = now; bptwl_irq(0x08); return; }
+    if (held >= 5 * ARM9_CLOCK_HZ) { nds_.power_off = true; return; }          // five seconds: off, whatever software says
+    if (held >= ARM9_CLOCK_HZ / 2) {                                           // half a second: shutdown
+      if (!bptwl_power_shut_) { bptwl_power_shut_ = true; bptwl_irq(0x02); }
+      if (!irq_mode) nds_.power_off = true;
+    }
+    return;
+  }
+  if (!bptwl_power_down_) return;
+  bptwl_power_down_ = false;
+  if (held < ARM9_CLOCK_HZ / 2) {                                              // a tap: reset
+    bptwl_irq(0x01);
+    if (!irq_mode) { nds_.dsi_soft_reset_pending = true; nds_.cpu(Cpu::ARM7).halted = true; }
+  }
 }
 
 u8 Io::bptwl_read(bool last) {
@@ -1349,8 +1644,8 @@ void Io::bptwl_write(u8 value, bool last) {
     dsi.bptwl_pos = 0xFFFFFFFF;
     return;
   }
-  if (p == 0x40) value &= 0x1F;
-  if (p == 0x41 && value > 4) value = 4;
+  if (p == 0x40) { value &= 0x1F; dsi_volume_ = value; }
+  if (p == 0x41) { if (value > 4) value = 4; dsi_backlight_ = value; }   // kept through a reset, as the BPTWL does
   if (p == 0x11 || p == 0x12 || p == 0x21 || p == 0x30 || p == 0x31 || p == 0x40 || p == 0x41 || p == 0x60 || p == 0x63 ||
       (p >= 0x70 && p <= 0x77) || p == 0x80 || p == 0x81)
     dsi.bptwl_regs[p] = value;
@@ -1704,9 +1999,11 @@ void Io::reprice_clock9_store(u32 idx) {
   a9.data_cycles = a9.timing9[0x04004004 >> 12][4 + idx];
 }
 
+static bool debug_mbk() { static const bool on = std::getenv("DS_DEBUG_MBK") != nullptr; return on; }
+
 // One MBK1-5 byte: slot `slot` of bank A (0), B (1) or C (2).
 void Io::mbk_map_slot(int bank, int slot, u8 value) {
-  if (getenv("DS_DEBUG_MBK")) std::fprintf(stderr, "[mbk] slot %c[%d] = %02x  t=%llu\n", "ABC"[bank], slot, value, (unsigned long long)nds_.sched.now());
+  if (debug_mbk()) std::fprintf(stderr, "[mbk] slot %c[%d] = %02x  t=%llu\n", "ABC"[bank], slot, value, (unsigned long long)nds_.sched.now());
   value &= bank == 0 ? ~0x72 : ~0x60;
   const u32 prot_bit = bank == 0 ? slot : bank == 1 ? 8 + slot : 16 + slot;
   if (dsi.mbk[0][8] & (1u << prot_bit)) return;
@@ -1768,7 +2065,7 @@ void Io::mbk_map_range(Cpu cpu, int bank, u32 value) {
   u32& reg = dsi.mbk[ci(cpu)][5 + bank];
   if (reg == value) return;
   reg = value;
-  if (getenv("DS_DEBUG_MBK")) {
+  if (debug_mbk()) {
     const u32 start = bank == 0 ? 0x03000000 + (((value >> 4) & 0xFF) << 16) : 0x03000000 + (((value >> 3) & 0x1FF) << 15);
     const u32 end   = bank == 0 ? 0x03000000 + (((value >> 20) & 0x1FF) << 16) : 0x03000000 + (((value >> 19) & 0x3FF) << 15);
     std::fprintf(stderr, "[mbk] range %c cpu%d val %08x -> %08x-%08x size %u  t=%llu\n",
@@ -1817,6 +2114,7 @@ template <class S> void Io::sync_state(S& s) {
   for (CpuIo& c : cpu_io) {
     s.fields(c.ime, c.ie, c.if_, c.ipc_sync, c.ipc_fifo_cnt, c.fifo_out.data, c.fifo_out.head, c.fifo_out.count, c.fifo_out.last, c.postflg, c.dma_fill);
     for (Timer& t : c.timers) s.fields(t.reload, t.control, t.counter, t.start_time);
+    if constexpr (S::reading) { c.fifo_out.head &= 15; if (c.fifo_out.count > 16) c.fifo_out.count = 16; }   // the file's word, held to the FIFO
     if constexpr (S::reading) {
       static const bool dbg = std::getenv("DS_DEBUG_STATE") != nullptr;
       if (dbg) for (int i = 0; i < 4; ++i) { const Timer& t = c.timers[i];
@@ -1832,6 +2130,8 @@ template <class S> void Io::sync_state(S& s) {
            rtc.status1, rtc.status2, rtc.datetime, rtc.alarm1, rtc.alarm2, rtc.clock_adjust, rtc.free_reg);
   s.fields(cart.auxspicnt, cart.auxspidata, cart.romctrl, cart.cmd, cart.transfer_pos, cart.transfer_len, cart.fifo_count, cart.fifo, cart.fifo_head,
            cart.late, cart.next_word_at, cart.event_armed);
+  if constexpr (S::reading) { cart.fifo_head &= 1; if (cart.fifo_count > 2) cart.fifo_count = 2; }
+  if constexpr (S::reading) { rtc.input_bit &= 7; rtc.output_bit &= 7; if (rtc.output_pos > 7) rtc.output_pos = 7; }   // a shift count and an index into output[8]
   s.fields(math.divcnt, math.sqrtcnt, math.div_num, math.div_den, math.div_quot, math.div_rem, math.sqrt_val, math.sqrt_res);
   wifi.sync_state_regs(s);
   bool fast_load_state = false;   // a fast-load cart transfer in flight, from older states
@@ -1850,6 +2150,10 @@ template <class S> void Io::sync_state(S& s) {
   wifi.sync_state_engine(s);  // appended (frames)
   if constexpr (S::reading) { sleeping = false; sleep_frame_cycles = 0; }
   s.fields(sleeping, sleep_frame_cycles);   // appended: older states are awake
+  if constexpr (S::reading) exmemcnt7 = exmemcnt & 0x7F;   // older states had one copy
+  s.fields(exmemcnt7);   // appended
+  s.fields(rtc.irq_flag);   // appended
+  if constexpr (S::reading) exmemcnt7 &= 0x7F;
   if constexpr (S::reading) nds_.bus.update_wifi_timings();
   s.end();
   if (nds_.dsi) {
@@ -1867,6 +2171,7 @@ template <class S> void Io::sync_state(S& s) {
     sdio.sync_state(s);         // appended
     cam.sync_state(s);          // appended
     s.fields(dsi.mic_cnt, dsi.mic_fifo, dsi.mic_rd, dsi.mic_wr, dsi.mic_level, dsi.mic_divider, dsi.mic_temp_count, dsi.mic_temp);
+    if constexpr (S::reading) { dsi.mic_rd &= 15; dsi.mic_wr &= 15; if (dsi.mic_level > 16) dsi.mic_level = 16; }   // the mic FIFO's positions
     s.end();
     if constexpr (S::reading) { nds_.sched.rebind(EventId::RtcClock, grid_rtc_event); nds_.sched.rebind(EventId::CamIrq, DsiCamModule::irq_event); nds_.sched.rebind(EventId::CamTransfer, DsiCamModule::transfer_event);
                                  nds_.sched.rebind(EventId::SdMmc, SdHost::ev_transfer_mmc); nds_.sched.rebind(EventId::Sdio, SdHost::ev_transfer_sdio);
@@ -1886,7 +2191,10 @@ template <class S> void Io::sync_state(S& s) {
     nds_.sched.rebind(EventId::LcdIrq, ev_lcd_irq);
     nds_.sched.rebind(EventId::Wifi, [](NDS& n, u32) { n.io.wifi.us_timer(); });
     // Clock is a session property, not state: this run's setting keeps
-    // going, rebased onto the restored timeline.
+    // going, rebased onto the restored timeline. A clock that follows the
+    // host shows the host's time again, not the hour the state was saved at
+    // (the chip's own registers -- status, alarms -- are the state's).
+    if (rtc_host_clock_) rtc_seed_time();
     if (rtc.ticking) { rtc.next_tick = nds_.sched.now() + ARM9_CLOCK_HZ; nds_.sched.schedule(EventId::Rtc, rtc.next_tick, rtc_ev, 0); }
     else nds_.sched.cancel(EventId::Rtc);
   }

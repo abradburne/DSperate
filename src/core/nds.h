@@ -75,6 +75,7 @@ struct NDS {
   // be written (cart/zip_cache.h), and a progress callback. Set before load_rom.
   std::string rom_cache_dir;
   u64 rom_cache_max_bytes = 0;                 // 0: no limit
+  bool rom_unzip_in_memory = false;            // cart.cache = off: inflate into RAM when it fits (ZipOpen::in_memory)
   cart::ZipProgress rom_progress = nullptr;
   void* rom_progress_user = nullptr;
   std::atomic<bool>* rom_cancel = nullptr;     // set from another thread to abandon the extraction
@@ -83,6 +84,15 @@ struct NDS {
   void normalise_boot_mode();           // see nds.cpp; called by load_bios
   // Which of the firmware's three Wi-Fi slots holds DSperate's access point, -1 if none.
   int firmware_ap_slot = -1;
+  // An old hacked DS firmware (it predates Nintendo WFC) keeps a copy of the
+  // header's first 0x180 bytes at 0x380 from the end, where its boot code
+  // reads it. That is Wi-Fi slot 3 and the page after: a game that writes
+  // its WFC settings wipes it and the firmware never boots again (on a real
+  // DS as well). Kept here from the dump, empty when the dump has no copy;
+  // put back at every reset and over a loaded override. See nds.cpp.
+  std::vector<u8> fw_boot_copy;
+  bool firmware_has_boot_copy() const { return !fw_boot_copy.empty(); }
+  void restore_firmware_boot_copy();
 
   // Console settings as the firmware holds them (dump's pages, or what
   // `user` built a generated firmware from). Reading gives back what a game
@@ -154,11 +164,20 @@ struct NDS {
   // the sidecar restores the dump's original settings.
   //
   // Both take the sidecar's path and report the reason on failure. save_
-  // returns true and writes nothing when no page has changed.
+  // returns true and writes nothing when nothing has changed.
+  //
+  // One sidecar serves the DS and the DSi firmware alike: the pages of the
+  // last FW_SHARED_TAIL bytes (the two user-settings copies and the Wi-Fi
+  // slots, laid out alike from the end of every retail image) are kept by
+  // their distance from the end and go into whichever image is loaded. A
+  // DS user block keeps a DSi image's extended block (its language mask).
+  // Any other page belongs to the image it came from; another image's are
+  // carried through a save untouched.
   static constexpr u32 FW_PAGE = 256;   // the flash's page, and the sidecar's granularity
+  static constexpr u32 FW_SHARED_TAIL = 0xC00;
   bool load_firmware_override(const std::string& path, std::string& err);
   bool save_firmware_override(const std::string& path, std::string& err);
-  bool firmware_override_dirty() const { return fw_dirty_pages > 0; }
+  bool firmware_override_dirty() const { return fw_dirty_pages > 0 || fw_sync_dirty; }
   void firmware_written(u32 offset);   // called from the SPI page-write path
   // GBA mode: a Game Boy Advance cartridge instead of a DS one (core/gba,
   // the DS's ARM7 in its GBA role). Once loaded, run_frame(), the
@@ -168,6 +187,11 @@ struct NDS {
   bool load_gba(const std::string& rom, const std::string& bios, std::string* err = nullptr);
   std::unique_ptr<gba::Gba> gba;
   bool gba_mode() const { return gba != nullptr; }
+  // DSi: the owner's settings between the firmware's user block and the
+  // NAND's TWLCFG (io/dsi_user_sync.h), whichever side changed since the
+  // last sync; the fingerprints go into the override. Call with the NAND and
+  // the override loaded, before the boot reads either. Notes say what moved.
+  void sync_dsi_owner(std::vector<std::string>& notes);
   void run_frame();
   // run_frame() in pieces: runs up to `cycles` of the current frame, true
   // when it completed. Lets local wireless answer a peer's CMD within a
@@ -176,9 +200,11 @@ struct NDS {
 
   // Whole-machine snapshots, taken only where run_frame() returns.
   // save_state does not disturb the run; a failed load_state leaves the
-  // machine unusable (reset it). `err` gets the reason on failure.
+  // machine as it was (when it cannot, `err` says to reset). `err` gets the
+  // reason on failure. Loading never marks a save file as needing a write.
   bool save_state(state::Writer& w, std::string& err);
   bool load_state(state::Reader& r, std::string& err);
+  bool load_state_into(state::Reader& r, std::string& err, state::Writer* undo, bool& began);   // load_state's body
   // Set by a DSi load_state without the state's SD card (folder changed, or
   // this session has none); empty otherwise. Frontends surface it.
   std::string sd_card_note;
@@ -202,6 +228,14 @@ struct NDS {
   std::vector<u8> fw_page_dirty;
   u32 fw_dirty_pages = 0;
   u64 firmware_id = 0;           // identity of the pristine dump; an override names it
+  // From the override: another image's own pages (kept for its save), the
+  // owner-sync fingerprints, and whether it carried a changed user block.
+  struct FwForeignPage { u32 image_size, page; std::vector<u8> data; };
+  std::vector<FwForeignPage> fw_foreign_pages;
+  u32 fw_sync_stamp[2] = {};      // firmware, NAND (0: never synced)
+  bool fw_sync_dirty = false;
+  bool fw_override_user = false;
+  u64 fw_writes = 0;              // counts firmware writes and syncs: a frontend saves the override when it moves
   // Identity of the two BIOS images in bus.bios9/bios7. A save state usually
   // restores the ARM7 mid-BIOS-routine, but the BIOS isn't part of the
   // state, so the header carries this to refuse a load against a different pair.

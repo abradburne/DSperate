@@ -17,9 +17,13 @@ struct Stats {
   u64 instrs_fallback = 0;     // routed to the interpreter helper
   u64 blocks_invalidated = 0;
   u64 flushes = 0;
+  u64 reclaims = 0;            // times stretches were emptied for reuse, and how many
+  u64 stretches_reclaimed = 0;
+  u64 reclaim_killed = 0;      // live blocks that went with them
   u64 entries = 0;             // native entries (one per scheduler slice at most)
   u64 code_bytes = 0;          // native bytes emitted (cold sections included)
   u64 hot_bytes = 0;           // of which hot-section (fast path) bytes
+  u64 stretch_waste = 0;       // bytes left unused at the ends of stretches
   u64 slow_accesses = 0;       // loads/stores that left the inline page-table path
   u64 blocks_revived = 0;      // killed blocks whose guest bytes matched again
   u64 bios_sha1_blocks = 0;    // DSi BIOS SHA-1 blocks run natively
@@ -45,6 +49,12 @@ void run_loop(void* scheduler);
 // Drop every translated block of `cpu`. Cheap to call; translation is lazy.
 void flush(CpuContext& cpu);
 void flush_all();
+// The page table of `cpu` was remapped somewhere in [lo, hi] (WRAMCNT, a DSi
+// window, the BIOS switch, a VRAM bank): drop the blocks translated from that
+// range whose bytes are no longer the ones the address shows. A block is found
+// by its pc alone, so without this the old translation would run on. Free when
+// nothing was translated from the range, which is the usual case.
+void remapped(CpuContext& cpu, u32 lo, u32 hi);
 
 // Per-instruction tracing: when enabled, every translated instruction calls
 // NDS::trace before executing, exactly as the interpreter does.

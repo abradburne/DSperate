@@ -11,6 +11,7 @@
 //   w1    effective address (preserved across cost arithmetic and slow path)
 //   x2,x3 page-table entry / host base
 //   w4-w7 temporaries; w7 = writeback value (preserved by the slow path)
+#include "core/cpu/block_xfer.h"
 #include "core/cpu/jit/jit_internal.h"
 #include "core/cpu/wait_loop.h"
 #include "core/cpu/jit/a64/convention.h"
@@ -38,6 +39,10 @@ using arm::TOp;
 constexpr u32 MAX_INSTRS = 64;
 constexpr size_t BLOCK_LIMIT = 28u << 10;    // hot + cold bytes; keeps every cross-section tbnz in range
 constexpr size_t COLD_CAP = 32u << 10;
+// Room one instruction needs in a stretch's gap, hot and cold sections together
+// (runtime.cpp's STRETCH_LEAST is above it). The most one emits is 152 hot +
+// 260 cold bytes on AArch64 (GS:DD, NSMB, Pokemon White; 2026-12-04).
+constexpr size_t SPLIT_ROOM = 1024;
 constexpr u32 OFF_SPSR = offsetof(CpuContext, hot) + offsetof(JitHot, spsr);
 
 // Flag bits for the liveness pass.
@@ -165,8 +170,11 @@ FlagUse arm_flag_use(u32 instr, bool a9) {
   case AOp::Mul: case AOp::Mla: case AOp::Umull: case AOp::Umlal: case AOp::Smull: case AOp::Smlal:
     if (s) u.writes = F_N | F_Z;
     break;
+  case AOp::LdrStrReg:
+    if (((instr >> 4) & 0xFF) == 0x06) u.reads |= F_C;   // an RRX offset shifts the carry in
+    break;
   case AOp::B: case AOp::Bl: case AOp::Bx: case AOp::BlxReg: case AOp::Clz: case AOp::Pld:
-  case AOp::LdrStrImm: case AOp::LdrStrReg: case AOp::LdrStrHImm: case AOp::LdrStrHReg:
+  case AOp::LdrStrImm: case AOp::LdrStrHImm: case AOp::LdrStrHReg:
   case AOp::Ldm: case AOp::Stm:
   case AOp::SmlaXY: case AOp::SmulXY: case AOp::SmlawY: case AOp::SmulwY: case AOp::SmlalXY: case AOp::Mrc:
     break;
@@ -355,6 +363,7 @@ public:
   }
 
   bool run();
+  void set_cold_top(u8* top) { cold_top_ = top; }
 
 private:
   JitCpu& jc_;
@@ -385,6 +394,7 @@ private:
   u32 dbytes_ = 0;             // hot bytes added by the counter itself
 
   u8* cold_buf_;
+  u8* cold_top_ = nullptr;   // where the cold section ends (the far end of the stretch's free gap)
   Emitter cold_;
   Emitter* cur_;
   struct Fix { size_t at; bool at_cold; size_t target; bool target_cold; const void* abs; };
@@ -442,19 +452,22 @@ private:
 
   bool finish() {
     assert(!in_cold());
-    const size_t cold_base = hot_.size();
-    blk_.hot_size = static_cast<u32>(cold_base);
+    const size_t hot_size = hot_.size();
+    blk_.hot_size = static_cast<u32>(hot_size);
     if (dslot_) { dslot_->hot_bytes = blk_.hot_size - dbytes_; dslot_->guest_instrs = dinstrs_; }
     if (hot_.remaining() < cold_.size() + 64) return false;
-    std::memcpy(hot_.cur(), cold_buf_, cold_.size());
-    hot_.set_pos(cold_base + cold_.size());
-    u8* base = hot_.base();
+    u8* const base = hot_.base();
+    u8* const cold_at = cold_top_ - cold_.size();
+    const size_t cold_base = static_cast<size_t>(cold_at - base);
+    std::memcpy(cold_at, cold_buf_, cold_.size());
+    blk_.cold = cold_at;
+    blk_.size = static_cast<u32>(hot_size + cold_.size());
     for (const Fix& f : fixes_) {
       u8* at = base + (f.at_cold ? cold_base + f.at : f.at);
       const u8* target = f.abs ? static_cast<const u8*>(f.abs) : base + (f.target_cold ? cold_base + f.target : f.target);
       Emitter::patch_rel(at, target);
     }
-    assert(hot_.size() >= 12 && "kill_block patches 12 bytes at the entry");
+    assert(hot_size >= 12 && "kill_block patches 12 bytes at the entry");
     for (const FmSiteRel& s : fm_sites_) rt().fm_new.push_back({s.fault, s.patch, static_cast<u32>(cold_base) + s.resume_cold, s.guest});
     return true;
   }
@@ -470,7 +483,7 @@ private:
     constexpr u32 SCAN = 8;
     u32 undecided = F_ALL, live = 0, nlo = std::min(lo, a), nhi = hi;
     for (u32 k = 0; k < SCAN && undecided; ++k, a += step()) {
-      if (!cpu_.page_table.read_ptr(a)) return F_ALL;
+      if (!cpu_.page_table.read_ptr(a) && !cpu_.nds->bus.bios7_code(cpu_.which, a)) return F_ALL;
       nlo = std::min(nlo, a); nhi = std::max(nhi, a + step() - 1);
       if (nhi - nlo >= mem::PAGE_SIZE) return F_ALL;
       const u32 raw = fetch(a);
@@ -913,6 +926,15 @@ private:
     e().bind(done);
     e().sub_reg(R_BUDGET, R_BUDGET, SCRATCH5);
   }
+  // The ARM7's BIOS answers a read by where it comes from (Bus::io_read), and
+  // translated code keeps no r15: a slow-path load on the ARM7 leaves the
+  // interpreter's value there first. Cold code only; w0 is the result register.
+  void emit_read_pc() {
+    if (a9_) return;
+    e().mov_imm(SCRATCH0, pc_ + (thumb_ ? 4 : 8));
+    e().str_w(SCRATCH0, R_CTX, off_reg(15));
+  }
+
   // One access at w1. const_nd >= 0: translate-time data cost, charged before
   // the access (nothing observes the budget in between).
   // `cold_poll`: the slow path polls and may leave at the next instruction; a
@@ -1009,6 +1031,7 @@ private:
     }
     cold_begin(fail);
     if (!is_load(m) && wdata != SCRATCH2) e().mov(SCRATCH2, wdata);
+    if (is_load(m)) emit_read_pc();
     call_stub(is_load(m) ? rt().slow_load[size_index(m)] : rt().slow_store[size_index(m)]);
     if (is_load(m)) emit_load_post(m, dst);
     cost();
@@ -1032,6 +1055,7 @@ private:
   // (both preserved by the stubs). LDM with r15 never reaches here.
   void emit_block_slow(u32 list, bool load, bool writeback, u32 rn, u32 n, bool user_bank, u32 pc_store_value) {
     e().and_imm(SCRATCH1, SCRATCH1, ~3u);
+    if (load) emit_read_pc();
     bool first = true;
     for (u32 i = 0; i < 16; ++i) {
       if (!(list & (1u << i))) continue;
@@ -1043,14 +1067,14 @@ private:
         // STM of its own base: old base if first in list, else new.
         if (i == 15) e().mov_imm(SCRATCH2, pc_store_value);
         else if (ub) e().ldr_w(SCRATCH2, R_CTX, ub);
-        else e().mov(SCRATCH2, (i == rn && !first && writeback) ? SCRATCH7 : host_reg(i));
+        else e().mov(SCRATCH2, (i == rn && writeback && cpu::stm_stores_new_base(a9_, first)) ? SCRATCH7 : host_reg(i));
         call_stub(rt().slow_store[2]);
       }
       e().add_imm(SCRATCH1, SCRATCH1, 4, true);
       first = false;
     }
     // LDM loading its own base keeps the loaded value.
-    if (load) { if (writeback && !(list & (1u << rn))) e().mov(host_reg(rn), SCRATCH7); }
+    if (load) { if (writeback && cpu::ldm_writeback_wins(a9_, thumb_, list, rn)) e().mov(host_reg(rn), SCRATCH7); }
     else if (writeback) e().mov(host_reg(rn), SCRATCH7);
     // Cost after the transfers, as the interpreter and the single-access slow path
     // charge it: an I/O access sees the time before this instruction's data cycles
@@ -1117,7 +1141,7 @@ private:
         if (ub) e().str_w(SCRATCH2, R_CTX, ub);
         ++k;
       }
-      if (writeback && !(list & (1u << rn))) e().mov(host_reg(rn), SCRATCH7);
+      if (writeback && cpu::ldm_writeback_wins(a9_, thumb_, list, rn)) e().mov(host_reg(rn), SCRATCH7);
     } else {
       for (u32 i = 0; i < 16; ++i) {
         if (!(list & (1u << i))) continue;
@@ -1125,7 +1149,7 @@ private:
         const u32 ub = user_bank ? user_bank_off(i) : 0;
         if (ub) { e().ldr_w(SCRATCH2, R_CTX, ub); src = SCRATCH2; }
         else if (i == 15) { e().mov_imm(SCRATCH0, pc_store_value); src = SCRATCH0; }
-        else if (i == rn && !first && writeback) src = SCRATCH7;
+        else if (i == rn && writeback && cpu::stm_stores_new_base(a9_, first)) src = SCRATCH7;
         else src = host_reg(i);
         if (k == 0 && fast) fm_fault_here();
         e().str_w(src, SCRATCH3, 4 * k);
@@ -1175,6 +1199,12 @@ private:
     cold_begin(fail);
     const size_t fb = cold_.size();
     emit_block_slow(list, load, writeback, rn, n, user_bank, pc_store_value);
+    // As the single-access slow path: these words went through the bus, so a
+    // store may have started a DMA, raised or unmasked an IRQ, or landed on
+    // code (this block's own tail included). The poll acts on it now, and
+    // leaves at the next instruction when the block must not go on.
+    call_stub(rt().poll);
+    e().word(make_key(pc_ + step(), thumb_));
     cold_end_jump(join);
     fm_walk(fb);
     if (!mode_fail.empty()) {
@@ -2058,7 +2088,7 @@ bool Translator::run() {
     const bool ends = thumb_ ? shape::thumb_ends_block(static_cast<u16>(raw)) : shape::arm_ends_block(raw, a9_);
     addr += step();
     if (ends) break;
-    if (!cpu_.page_table.read_ptr(addr)) break;
+    if (!cpu_.page_table.read_ptr(addr) && !cpu_.nds->bus.bios7_code(cpu_.which, addr)) break;
   }
 
   phase(prof::JIT_TX_DECODE);
@@ -2066,7 +2096,7 @@ bool Translator::run() {
   u32 span_lo = start, span_hi = addr - 1;
   u32 live = exit_flag_live(addr, span_lo, span_hi);
   for (size_t i = instrs_.size(); i-- > 0;) {
-    instrs_[i].live_out = live;
+    instrs_[i].live_out = rt().trace ? F_ALL : live;   // a traced run prints the CPSR at every instruction: no flag is dead to it
     const FlagUse u = thumb_ ? thumb_flag_use(static_cast<u16>(instrs_[i].raw), a9_) : arm_flag_use(instrs_[i].raw, a9_);
     live = u.reads | (live & ~u.writes);
   }
@@ -2131,7 +2161,8 @@ bool Translator::run() {
   for (size_t i = 0; i < instrs_.size(); ++i) {
     const Instr& in = instrs_[i];
     if (i > 0 && hot_.size() + cold_.size() > BLOCK_LIMIT) { end_addr = in.addr; break; }
-    if (hot_.remaining() < 8192 || cold_.remaining() < 4096) return false;
+    // Room for one instruction: the hot and cold sections come out of the same gap.
+    if (hot_.remaining() < cold_.size() + SPLIT_ROOM || cold_.remaining() < 4096) return false;
     pc_ = in.addr;
     live_ = in.live_out;
     if (rt().trace) { flush_pending(); emit_trace(in.raw); }
@@ -2158,11 +2189,11 @@ bool Translator::run() {
 
 } // namespace
 
-bool backend::translate_block(JitCpu& jc, u32 key, u8* buf, size_t cap, Block& b, u32& size) {
-  Emitter e(buf, cap);
+bool backend::translate_block(JitCpu& jc, u32 key, u8* buf, u8* cold_top, Block& b) {
+  Emitter e(buf, static_cast<size_t>(cold_top - buf));
   Translator t(jc, key, e, b);
+  t.set_cold_top(cold_top);
   if (!t.run()) return false;
-  size = static_cast<u32>(e.size());
   return true;
 }
 

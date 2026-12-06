@@ -160,6 +160,8 @@ public:
 
   // Owned by the frontend (built once at boot); the menu only points at it.
   // Null or empty leaves open_games() showing "no games" on the page.
+  void set_console_rows(bool power_cycle, int swap_to) override { power_cycle_ = power_cycle; swap_to_ = swap_to; }
+  void set_quit_powers_off(bool on) override { quit_powers_off_ = on; }
   void set_games(const std::vector<GameEntry>* games) override { games_ = games; }
   // Raised as the launcher's own modal page: not reached from the root menu,
   // and B does not back out (nothing behind it -- the loader cart has faded
@@ -198,7 +200,7 @@ public:
 
   // Root page is a table in menu.cpp (kRoot); this is its length. Panel is
   // sized at draw time from the canvas, no fixed ceiling.
-  static constexpr int kRootRows = 9;
+  static constexpr int kRootRows = 11;
   static constexpr int kSlotRows = 5;   // ten slots as two columns of five; kAutoSlot in a row under both
 
 private:
@@ -269,6 +271,10 @@ private:
   mutable int set_top_[5] = {};  // written by draw; scroll depends on canvas rows fitted
   bool have_options() const { return host_ != nullptr; }
   bool have_states() const { return !net_session_; }
+  bool power_cycle_ = false;
+  bool quit_powers_off_ = false;
+  int  swap_to_ = 0;
+  std::string root_label(int item) const;   // a table row's text (SWAP names its console)
   // The table a settings page shows, and where its row state lives.
   const Setting* table() const;
   int  table_slot() const;

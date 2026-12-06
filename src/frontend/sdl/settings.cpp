@@ -20,13 +20,14 @@ const Choice kSkipMode[] = {{"adaptive", N_("ADAPTIVE")}, {"fixed", N_("FIXED")}
 // Panel-typical rates, plus the console's own (auto, the default) and no limit.
 const Choice kLimiter[] = {{"auto", N_("CONSOLE (59.8)")}, {"30", "30"}, {"60", "60"}, {"120", "120"},
                            {"144", "144"}, {"240", "240"}, {"off", N_("UNLIMITED")}};
+const Choice kTiming[]   = {{"fast", N_("FAST")}, {"exact", N_("EXACT")}, {"turbo", N_("TURBO")}};
 const Choice kIntScale[] = {{"off", N_("OFF")}, {"under", N_("UNDER")}, {"over", N_("OVER")}};
 const Choice kHires3d[] = {{"1", "1X"}, {"2", "2X"}, {"4", "4X"}};
 const Choice kSeam[]     = {{"dark", N_("DARK")}, {"blend", N_("BLEND")}, {"blend_linear", N_("BLEND LINEAR")}};
 const Choice kChunky[]   = {{"false", N_("OFF")}, {"mean", N_("DEFAULT")}, {"extreme", N_("ADAPTIVE")},
                             {"mode", N_("COMMON")}, {"tl", N_("FIRST")}, {"min", N_("DARKEST")}, {"max", N_("LIGHTEST")}};
-const Choice kAa[]       = {{"false", N_("OFF")}, {"true", N_("ON")}, {"enhanced", N_("ENHANCED")}};
 const Choice kColourProfile[] = {{"off", N_("OFF")}, {"nds", N_("DS")}, {"nds_lite", N_("DS LITE")}, {"gba", "GBA"}};
+const Choice kGpuScale[] = {{"1", "1X"}, {"1.5", "1.5X"}, {"2", "2X"}, {"2.5", "2.5X"}, {"3", "3X"}, {"3.5", "3.5X"}, {"4", "4X"}};
 // GBA DS's display shaders, in its order (frontend/video/lcd_shader.h).
 const Choice kLcdShader[] = {{"off", N_("OFF")}, {"grid", N_("LCD GRID")}, {"scanlines", N_("SCANLINES")}, {"soft", N_("SOFT CELLS")},
                              {"subpixels_light", N_("SUBPIXELS LIGHT")}, {"subpixels", N_("SUBPIXELS")}, {"subpixels_strong", N_("SUBPIXELS STRONG")}};
@@ -44,13 +45,20 @@ const Choice kMonth[]    = {{"1", N_("JANUARY")}, {"2", N_("FEBRUARY")}, {"3", N
 const Choice kNetMode[]  = {{"off", N_("OFF")}, {"auto", N_("AUTO")}, {"host", N_("HOST")}, {"guest", N_("GUEST")},
                             {"internet", N_("INTERNET")}};
 // A plain-address DNS form also exists in the config but has nowhere in a
-// pick row. WIIMMFI is default since Nintendo WFC is gone; HOST resolves to
-// nothing unless pointed at a private server.
-const Choice kWifiDns[]  = {{"wiimmfi", "WIIMMFI"}, {"host", NC_("wifi.dns", "HOST")}};
+// pick row. WIIMMFI is default since Nintendo WFC is gone; WIILINK is the
+// other revival that serves DS games unpatched; HOST resolves to nothing
+// unless pointed at a private server.
+const Choice kWifiDns[]  = {{"wiimmfi", "WIIMMFI"}, {"wiilink", "WIILINK"}, {"host", NC_("wifi.dns", "HOST")}};
 const Choice kLanguage[] = {{"0", N_("JAPANESE")}, {"1", N_("ENGLISH")}, {"2", N_("FRENCH")},
                             {"3", N_("GERMAN")}, {"4", N_("ITALIAN")}, {"5", N_("SPANISH")}};
 const Choice kCheck[]    = {{"false", "[ ]"}, {"true", "[X]"}};
+// The battery save's file (save_file.h): auto uses the one there is, or asks.
+const Choice kSaveFile[] = {{"auto", N_("AUTO")}, {"sav", N_("RAW (.SAV)")}, {"dsv", N_("DRASTIC (.DSV)")}, {"srm", N_("RETROARCH (.SRM)")}};
+const Choice kGbaSaveFile[] = {{"auto", N_("AUTO")}, {"sav", N_("RAW (.SAV)")}, {"srm", N_("RETROARCH (.SRM)")}};
 const Choice kRumble[]   = {{"auto", N_("AUTO")}, {"on", N_("ON")}, {"off", N_("OFF")}};
+const Choice kMotion[]   = {{"auto", N_("AUTO")}, {"retail", N_("MOTION PACK")}, {"homebrew", N_("MOTION CARD")}, {"off", N_("OFF")}};
+const Choice kMotionSrc[] = {{"auto", N_("AUTO")}, {"pad", N_("CONTROLLER")}, {"sensor", N_("SENSOR")}, {"stick", N_("STICK")}};
+const Choice kMotionStick[] = {{"right", N_("RIGHT")}, {"left", N_("LEFT")}};
 const Choice kAnalog[]   = {{"auto", N_("AUTO")}, {"off", N_("OFF")}, {"left", N_("LEFT STICK")}, {"right", N_("RIGHT STICK")}, {"dual", N_("TWO STICKS")}};
 const Choice kAnalogLayout[] = {{"auto", N_("AUTO")}, {"packed", N_("PACKED")}, {"extended", N_("EXTENDED")}};
 const Choice kLayout[]   = {{"vertical", N_("VERTICAL")}, {"horizontal", N_("HORIZONTAL")}, {"single", N_("SINGLE")},
@@ -62,6 +70,13 @@ std::array<Choice, kMaxUiLanguages> kUiLanguages = [] {
   std::array<Choice, kMaxUiLanguages> a{};
   a.fill(Choice{"", ""});
   a[0] = Choice{"auto", N_("AUTO")};
+  return a;
+}();
+// Filled by set_camera_images, as the languages are.
+std::array<Choice, kMaxCameraImages> kCameraImages = [] {
+  std::array<Choice, kMaxCameraImages> a{};
+  a.fill(Choice{"", ""});
+  a[0] = Choice{"", N_("TEST PATTERN")};
   return a;
 }();
 const Choice kCorner[]   = {{"tl", N_("TOP LEFT")}, {"tr", N_("TOP RIGHT")}, {"bl", N_("BOTTOM LEFT")}, {"br", N_("BOTTOM RIGHT")}};
@@ -115,10 +130,19 @@ const Setting kEmuSettings[] = {
   number("audio.buffer_size", N_("AUDIO BUFFER"), 20, 200, 10, "auto", FlagLive, Dep::None,
          N_("SOUND HELD AHEAD. LOWER IS LESS DELAY, LESS SLACK BEFORE A LATE FRAME IS HEARD"),
          "auto", N_("AUTO"), " MS"),
+  boolean("audio.hw_filter", N_("HARDWARE AUDIO"), "false", FlagLive, Dep::None,
+          N_("THE CONSOLE'S OWN OUTPUT: A DS'S 10 BITS AND NOTHING ABOVE 16 KHZ, OR A DSI'S CODEC FILTER")),
+  // Turbo is not the console's speed: the host warns once a session when it is picked here (main.cpp).
+  pick("emu.timing", N_("CPU TIMING"), kTiming, 3, "fast", FlagRestart, Dep::None,
+       N_("EXACT IS THE CONSOLE'S, AND SLOWER TO RUN. TURBO GIVES GAMES MORE CPU: SMOOTHER, MAY BREAK SOME")),
   boolean("emu.autosave", N_("AUTOSAVE ON QUIT"), "false", FlagLive, Dep::None,
           N_("SAVE A STATE WHEN THE EMULATOR EXITS, TO RESUME FROM")),
   boolean("emu.autoload", N_("AUTOLOAD ON START"), "false", FlagRestart, Dep::None,
           N_("WHEN A GAME STARTS, RESUME FROM ITS AUTOSAVED STATE IF THERE IS ONE")),
+  pick("emu.save_file", N_("SAVE FILE"), kSaveFile, 4, "auto", FlagRestart, Dep::None,
+       N_("WHICH OF A GAME'S SAVE FILES IT USES. AUTO: THE ONLY ONE, OR ASK WHEN THERE ARE MORE")),
+  boolean("emu.dsi_enhanced", N_("DSI ENHANCED GAMES"), "false", FlagRestart, Dep::DsiFirmware,
+          N_("RUN DSI-ENHANCED GAME CARDS AS A DSI. NEEDS THE DSI BIOS, AND RUNS HEAVIER")),
   boolean("emu.dsi_hide_installed", N_("HIDE NAND DSIWARE"), "false", FlagRestart, Dep::None,
           N_("DSI MENU: HIDE THE NAND DUMP'S OWN TITLES. THE DUMP IS NOT CHANGED")),
   boolean("emu.dsi_nand_shortcuts", N_("DSI NAND LINKS"), "false", FlagLive, Dep::ShortcutsPath,
@@ -126,17 +150,26 @@ const Setting kEmuSettings[] = {
   // Always this game's own file: "don't ask again" wrote it there.
   boolean("slot2.ask", N_("ASK FOR GBA GAME"), "true", FlagRestart, Dep::Slot2Link,
           N_("BEFORE THIS GAME STARTS, OFFER THE GBA GAMES IT READS. KEPT FOR THIS GAME")),
+  pick("slot2.gba_save_file", N_("GBA SAVE FILE"), kGbaSaveFile, 3, "auto", FlagRestart, Dep::Slot2Link,
+       N_("WHICH OF THE GBA GAME'S SAVE FILES IT USES. AUTO: THE ONLY ONE, OR ASK WHEN THERE ARE MORE")),
   // TRANSLATORS: Nintendo's slot-2 accessory: its official name in your language where it has one.
   pick("slot2.rumble", N_("RUMBLE PAK"), kRumble, 3, "auto", FlagRestart, Dep::None,
        N_("IN SLOT 2 WHEN NO GBA GAME IS. AUTO: WHEN THE CONTROLLER CAN RUMBLE")),
   number("slot2.rumble_strength", N_("RUMBLE STRENGTH"), 10, 100, 10, "100", FlagLive, Dep::RumblePak,
          N_("HOW HARD THE MOTOR RUNS WHEN THE GAME RUMBLES"), nullptr, nullptr, "%"),
+  // TRANSLATORS: the slot-2 motion accessory (Tony Hawk's Motion came with one).
+  pick("slot2.motion", N_("MOTION PACK"), kMotion, 4, "auto", FlagRestart, Dep::None,
+       N_("A TILT SENSOR IN SLOT 2. AUTO: FOR THE GAME THAT NEEDS IT")),
+  pick("slot2.motion_source", N_("TILT FROM"), kMotionSrc, 4, "auto", FlagRestart, Dep::None,
+       N_("THE CONTROLLER'S OR HANDHELD'S OWN SENSOR WHERE THERE IS ONE, ELSE A STICK")),
+  pick("slot2.motion_stick", N_("TILT STICK"), kMotionStick, 2, "right", FlagLive, Dep::None,
+       N_("THE STICK THAT TILTS WHEN THERE IS NO SENSOR. THE PEN LETS GO OF IT MEANWHILE")),
   number("slot2.solar", N_("SOLAR SENSOR"), 0, 10, 1, "5", FlagLive, Dep::SolarSensor,
          N_("THE SUNLIGHT A BOKTAI CARTRIDGE SEES: 0 DARK, 10 FULL SUN")),
   pick("net.mode", N_("NETWORK FEATURES"), kNetMode, 5, "off", FlagLive, Dep::Net,
        N_("LOCAL WIRELESS, OR INTERNET. AUTO JOINS A SESSION, ELSE HOSTS ONE")),
-  pick("wifi.dns", "DNS", kWifiDns, 2, "wiimmfi", FlagRestart, Dep::NetInternet,
-       N_("WHERE THE GAME LOOKS UP ITS SERVERS. NINTENDO'S ARE GONE; WIIMMFI REPLACES THEM")),
+  pick("wifi.dns", "DNS", kWifiDns, 3, "wiimmfi", FlagRestart, Dep::NetInternet,
+       N_("WHERE THE GAME LOOKS UP ITS SERVERS. NINTENDO'S ARE GONE; WIIMMFI OR WIILINK REPLACE THEM")),
   end(),
 };
 
@@ -175,12 +208,14 @@ const Setting kVideoSettings[] = {
          N_("PANEL PIXELS PER CELL"), "auto", N_("AUTO")),
   pick("video.colour", N_("COLOUR"), kColourProfile, 4, "off", FlagLive, Dep::None,
        N_("ANOTHER SCREEN'S COLOURS: THE ORIGINAL DS, THE BRIGHTER DS LITE, OR THE GBA")),
-  pick("video.aa", N_("ANTI-ALIASING"), kAa, 3, "false", FlagLive, Dep::None,
-       N_("DS ACCURATE IN CPU RENDER, 4X MSAA ON GPU (VULKAN ONLY)")),
+  boolean("video.aa", N_("ANTI-ALIASING"), "false", FlagLive, Dep::None,
+          N_("DS ACCURATE IN CPU RENDER, 4X MSAA ON GPU (VULKAN ONLY)")),
   pick("video.hires3d", N_("3D RESOLUTION"), kHires3d, 3, "1", FlagLive, Dep::None,
        N_("DRAW THE 3D AGAIN ON THE GPU AT 2X OR 4X FOR THE SCREEN (RENDERER SINK, GLES)")),
   boolean("video.gpu3d", "GPU 3D", "false", FlagLive, Dep::None,
           N_("DRAW THE 3D LAYER ON THE GPU WHEN POSSIBLE, OTHERWISE CPU IS USED")),
+  pick("video.gpu3d_scale", N_("GPU 3D SCALE"), kGpuScale, 7, "1", FlagLive, Dep::Gpu3dScale,
+       N_("THE MOST THE GPU DRAWS 3D AT, TIMES THE DS'S (VULKAN ONLY). A SMALLER VIEW TAKES LESS. 2D STAYS AS IT IS")),
   boolean("video.fps", N_("FPS COUNTER"), "false", FlagLive, Dep::None,
           N_("FRAMES PER SECOND IN THE CORNER OF THE SCREEN")),
   boolean("video.fullscreen", N_("FULLSCREEN"), "false", FlagDeferred, Dep::Windowed, nullptr),
@@ -206,6 +241,8 @@ const Setting kLayoutSettings[] = {
           N_("THE SMALLER SCREEN'S SIZE. AUTO FITS WHOLE PIXELS"), "auto", N_("AUTO")),
   percent("video.dominant_threshold", N_("DOMINANT THRESHOLD"), 10, 99, 5, "0.25", FlagDeferred, Dep::DominantThreshold,
           N_("THE SMALLEST SECONDARY AUTO WILL ACCEPT")),
+  boolean("video.small_screen_fx", N_("SMALL SCREEN FX"), "true", FlagDeferred, Dep::SmallScreen,
+          N_("VISUAL FX ON THE SMALLER SCREEN TOO. OFF SHOWS IT PLAIN: NO GRID, SEAMS, BILINEAR OR CHUNKY")),
   check("video.layout_cycle.vertical", N_("CYCLE VERTICAL"), "true", FlagLive, Dep::OneWindow,
         N_("THE LAYOUT HOTKEYS STEP THROUGH THE TICKED LAYOUTS")),
   check("video.layout_cycle.horizontal", N_("CYCLE HORIZONTAL"), "true", FlagLive, Dep::OneWindow,
@@ -236,8 +273,25 @@ const Setting kUserSettings[] = {
          N_("NOT CHECKED AGAINST THE MONTH, AS THE CONSOLE DOES NOT EITHER")),
   pick("user.language", N_("LANGUAGE"), kLanguage, 6, "1", FlagRestart, Dep::None,
        N_("THE LANGUAGE MULTI-LANGUAGE GAMES START IN")),
+  number("emu.brightness", N_("BRIGHTNESS"), 1, 5, 1, "4", FlagLive, Dep::HostBacklight,
+         N_("THE SCREENS' BACKLIGHT, AS THE DSI'S FIVE LEVELS. THE DSI MENU'S OWN BUTTON MOVES IT TOO")),
+  boolean("emu.dsi_user_sync", N_("SYNC DSI SETTINGS"), "true", FlagRestart, Dep::DsiFirmware,
+          N_("ONE OWNER FOR THE DS AND THE DSI MENU. OFF KEEPS THE DSI'S SETTINGS APART")),
+  pick("emu.dsi_camera_image", N_("DSI CAMERA PICTURE"), kCameraImages.data(), kMaxCameraImages, "", FlagLive | FlagVerbatim, Dep::DsiFirmware,
+       N_("WHAT THE DSI'S CAMERAS SEE: A PICTURE FROM PATHS.DSI_PHOTOS, OR COLOUR BARS")),
   end(),
 };
+
+void set_camera_images(const std::vector<std::string>& names) {
+  static std::vector<std::string> kept;
+  kept = names;
+  for (int i = 1; i < kMaxCameraImages; ++i) kCameraImages[i] = Choice{"", ""};
+  int n = 1;
+  for (const std::string& name : kept) {
+    if (n == kMaxCameraImages) break;
+    kCameraImages[n++] = Choice{name.c_str(), name.c_str()};
+  }
+}
 
 void set_ui_languages(const std::vector<UiLanguage>& languages) {
   // Owned here so the table's pointers stay valid; set once, at startup.
@@ -280,6 +334,8 @@ std::string percent_str(int p) {
 }
 
 int choice_index(const Setting& s, const std::string& v) {
+  // video.aa's older mode words are on (the frontend's aa_on).
+  if (s.type == T::Bool && !std::strcmp(s.key, "video.aa") && (v == "enhanced" || v == "accurate" || v == "smooth")) return 1;
   for (int i = 0; i < s.nchoices; ++i) {
     if (v == s.choices[i].value) return i;
     if (s.type == T::Bool && truthy(v) == truthy(s.choices[i].value)) return i;   // tolerate hand-edited variants
@@ -315,8 +371,9 @@ std::string display_value(const Setting& s, const std::string& value) {
     const int i = choice_index(s, v);
     if (i < 0) return v;   // unknown value: show as-is, not silently remapped
     const char* label = s.choices[i].label;
-    // Language names are their own; only the language row's AUTO is translated.
-    if ((s.flags & FlagVerbatim) && v != "auto") return label;
+    // Language names and file names are their own; only the row's first
+    // choice (AUTO, TEST PATTERN) is translated.
+    if ((s.flags & FlagVerbatim) && i != 0) return label;
     // A choice marked NC_(key, ...) has the setting's key as its context.
     const char* in_context = i18n::trc(s.key, label);
     return in_context != label ? in_context : i18n::tr(label);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/gpu/texcache.h"
+#include "core/gpu/alpha_grid.h"
 #include "core/profile.h"
 
 #include <algorithm>
@@ -74,7 +75,7 @@ const u32* TextureCache::lookup(const VramMap& vm, u32 fmt, u32 base, u32 width,
 TextureCache::Ref TextureCache::lookup_ref(const VramMap& vm, u32 fmt, u32 base, u32 width, u32 height, u32 texpal, u32 alpha0) {
   if (fmt == 0) return {};
   const Entry& e = find_or_decode(vm, fmt, base, width, height, texpal, alpha0);
-  return { e.texels.data(), static_cast<u32>(e.texels.size()), e.id, e.version, e.alphas };
+  return { e.texels.data(), static_cast<u32>(e.texels.size()), e.id, e.version, e.transparent, e.alpha_grid, e.grid31, e.grid_part, e.alphas };
 }
 
 TextureCache::Entry& TextureCache::find_or_decode(const VramMap& vm, u32 fmt, u32 base, u32 width, u32 height, u32 texpal, u32 alpha0) {
@@ -225,12 +226,12 @@ void TextureCache::decode(const VramMap& vm, Entry& e) {
     src(base, n * 2, false);
     break;
   }
-  u32 alphas = 0;
-  for (u32 i = 0; i < n && alphas != 7u; ++i) {
-    const u32 a = (out[i] >> 16) & 0x1Fu;
-    alphas |= a == 0 ? ALPHA_ZERO : a == 31 ? ALPHA_FULL : ALPHA_PARTIAL;
-  }
-  e.alphas = static_cast<u8>(alphas);
+  e.alpha_grid = alpha_grid_of(out, e.width, e.height);
+  e.transparent = e.alpha_grid != 0;
+  if (e.fmt == 1 || e.fmt == 6) { e.grid31 = alpha_grid_of(out, e.width, e.height, 31, 31); e.grid_part = alpha_grid_of(out, e.width, e.height, 1, 30); }
+  else { e.grid31 = ~u64{0}; e.grid_part = 0; }
+  // The hi-res raster's classes from the grids (a format without an alpha field counts as having alpha 31).
+  e.alphas = static_cast<u8>((e.transparent ? ALPHA_ZERO : 0) | (e.grid_part ? ALPHA_PARTIAL : 0) | (e.grid31 ? ALPHA_FULL : 0));
 }
 
 } // namespace ds::gpu

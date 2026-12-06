@@ -41,7 +41,13 @@ public:
   void set_external_rate(double hz) { ext_rate_ = hz; }
   void push_frames(const s16* lr, size_t frames) { for (size_t i = 0; i < frames; ++i) push(lr[i * 2], lr[i * 2 + 1]); }
   void set_apply_bias(bool on) { apply_bias_ = on; }
+  // audio.hw_filter: the speaker output cut to the DS's 10 bits (GBATEK: the DAC takes 0..3FFh after the bias),
+  // as melonDS does. The DS only (no SOUNDBIAS stage on the DSi); captures keep their 16 bits. Not saved.
+  void set_ten_bit(bool on) { ten_bit_ = on; }
   void catch_up();
+  // A capture is running under the kept batch (ev_mix; DS_SPU_CAP_BATCH): an interrupt request catches the mixer up first.
+  bool cap_lazy() const { return cap_lazy_on_ && ((cap_[0].cnt | cap_[1].cnt) & 0x80); }
+  bool cap_lazy_on_ = false;
 
   // Output ring (stereo frames). `take` copies up to `max_frames` into `dst`
   // (2 * frames s16) and returns the count.
@@ -120,6 +126,7 @@ private:
   u32  mix_period_ = MIX_PERIOD;         // MIX_PERIOD, or MIX_PERIOD_47K on a DSi with SNDEXCNT bit 13
   u32  timer_step_ = TIMER_STEP;         // mix_period_ / 4
   bool apply_bias_ = true;               // SOUNDBIAS: DS yes, DSi no
+  bool ten_bit_ = false;                 // set_ten_bit
   u32  batch_ = 16;                      // samples per mix event
   double ext_rate_ = 0;                  // set_external_rate
 

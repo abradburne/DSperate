@@ -80,6 +80,7 @@ struct Rtc {
   u8  datetime[7] = {0, 1, 1, 0, 0, 0, 0};   // yy mm dd dow hh mm ss (BCD)
   u8  alarm1[3] = {}, alarm2[3] = {};
   u8  clock_adjust = 0, free_reg = 0;
+  u8  irq_flag = 0;             // 0x10 / 0x20: the INT1 / INT2 lines; 0x01: a minute has carried
   // Off by default for determinism; see Io::start_rtc_clock.
   bool ticking = false;
   u64  next_tick = 0;           // next one-second carry
@@ -192,6 +193,46 @@ public:
   DsiCamModule cam;        // 0x04004200 (ARM9); sensors on I2C 0x78/0x7A
   void request_irq2(u32 bit);
   void bptwl_reset();
+  // The DSi's power button and volume keys, from the frontend (no-ops on a DS).
+  // They reach software as BPTWL interrupt flags (register 0x10, IRQ2 bit 6
+  // when register 0x12 enables it); with the interrupt off the controller
+  // resets or powers off itself. After melonDS DSi_BPTWL.
+  // Power: call with `down` every frame it is held, and once with false on release.
+  void dsi_power_button(bool down);
+  void dsi_volume_button(bool up);   // one press (the frontend's key repeat is the hold)
+  // The host's battery, from the frontend: `percent` 0-100, or -1 for none
+  // (the reset's full battery on the charger), and whether a charger is in.
+  // A DSi shows it as BPTWL register 0x20 (level in bits 0-3, charging in
+  // bit 7; levels 1 and 0 raise its low/empty interrupt), a DS as the power
+  // chip's battery-low bit (register 1). Kept across resets; not in a state.
+  void set_host_battery(int percent, bool charging);
+  void apply_host_battery(bool live);
+  int  host_battery_ = -1;
+  bool host_charging_ = true;
+  // The screens' backlights as the console has them: each screen's on/off
+  // (the power chip's register 0, bit 3 upper and bit 2 lower) and the level
+  // as one of five, 1-5. A DSi's is BPTWL register 0x41 (0-4) plus one; a DS
+  // Lite's is the power chip's register 4 (0-3) spread over 1, 2, 4, 5. An
+  // original DS has no levels and never writes register 4.
+  struct Backlight { bool upper = true, lower = true; int level = 5; };
+  Backlight backlight() const;
+  // The power chip's battery-low bit (register 1): where the console reads its battery as low, which turns a DS's
+  // power LED red. Set from the host battery (set_host_battery).
+  bool battery_low() const { return spi_pm.regs[1] & 1; }
+  // The DSi's level (1-5), from the frontend: register 0x41 now and after a
+  // reset, as the BPTWL keeps it through power-off. Not in a state.
+  void set_backlight_level(int level);
+  u8   dsi_backlight_ = 0x04;
+  // The DSi's volume, BPTWL register 0x40 (0-31): read by the frontend, which
+  // plays at it under OSperate, and set from it: now and after a reset, as
+  // the BPTWL keeps it through power-off. Not in a state.
+  int  dsi_volume() const { return dsi.bptwl_regs[0x40] & 0x1F; }
+  void set_dsi_volume(int level);
+  static int volume_step(int level, bool up);   // one press of a DSi's volume key, from `level`
+  u8   dsi_volume_ = 0x1F;
+  void bptwl_irq(u8 flags);
+  bool bptwl_power_down_ = false, bptwl_power_shut_ = false;   // this press: held, and its shutdown flag raised
+  u64  bptwl_power_since_ = 0;
   void reprice_clock9_store(u32 idx);
   void i2c_write_cnt(u8 value);
   u8   bptwl_read(bool last);
@@ -234,8 +275,20 @@ public:
   void dsi_mic_clock(s16 sample);
   // Game has sampled AUX at least once.
   bool mic_used() const { return mic_used_; }
+  // The game read the touchscreen controller's AUX input (the DS way to the microphone) within the last
+  // two frames, as opposed to recording through the DSi's MIC_CNT FIFO or its DSP. The frontend's noise
+  // gate, which serves loudness detection, applies only then.
+  bool mic_aux_recent() const;
+  // The DSi's DSP has started listening: it takes the microphone through I2S,
+  // past the registers that otherwise say a game wants it.
+  void note_mic_wanted() { mic_used_ = true; }
   void update_key_irq();
+  // EXMEMCNT. Bits 7-15 are the ARM9's and both CPUs read them; bits 0-6 (the
+  // GBA slot's waits) are one copy per CPU. `exmemcnt` is the ARM9's register.
   u16 exmemcnt = 0;
+  u8  exmemcnt7 = 0;         // the ARM7's bits 0-6
+  // The slot's waits are those of the CPU that owns it (bit 7), as melonDS.
+  u16 exmemcnt_slot2() const { return (exmemcnt & 0x80) ? static_cast<u16>((exmemcnt & 0xFF80) | exmemcnt7) : exmemcnt; }
   u16 wifiwaitcnt = 0;       // 0x04000206 (ARM7): live only while POWCNT2 bit 1
   u16 rcnt = 0;                     // 0x04000134 (ARM7), readback only
   u16 spicnt = 0; u8 spidata = 0;   // bit 7 never stored, see spi_busy()
@@ -243,10 +296,29 @@ public:
   SpiFirmware spi_fw; SpiTouch spi_tsc; SpiPower spi_pm;
   const s16* mic_ = nullptr; size_t mic_count_ = 0; u64 mic_start_ = 0;
   mutable bool mic_used_ = false;
+  // The SDK's microphone auto-sampling interrupts the ARM7 at the sample rate (7.8 kHz in the DS Zeldas, 130
+  // interrupts a frame) whether or not anything is listening. An ARM7 timer whose handler has read the AUX input
+  // after each of its last MIC_IDLE_STREAK delivered interrupts has only one in MIC_IDLE_EVERY delivered while no
+  // input arrives (no samples from the frontend); the first frame with input ends it. Fast and turbo timing, DS
+  // mode; DS_MIC_IDLE=0 turns it off, DS_MIC_IDLE=N (2-255) sets the ratio. Not saved with a state.
+  static constexpr u32 MIC_IDLE_STREAK = 64, MIC_IDLE_EVERY = 16;
+  mutable u64 mic_conv_at_ = 0;                 // when the AUX input was last read
+  mutable bool mic_conv_new_ = false;
+  u64 mic_tim_irq_at_[4] = {};                  // each ARM7 timer's last delivered interrupt
+  u8  mic_tim_streak_[4] = {}, mic_tim_skip_[4] = {};
+  bool mic_idle_gate(int idx);                  // true: deliver this overflow's interrupt
   Rtc rtc;
   Cart cart;
   u16 arm7_bios_prot = 0;    // reads below this from outside the BIOS return garbage
   bool cart_drq() { cart_catch_up(); return (cart.romctrl & 0x00800000) != 0; }
+  // ROMCTRL polled for the next word's DRQ (a CPU copy loop spins on it between words, a dozen reads a word):
+  // after this many back-to-back reads that find none, the rest of the wait for the word is charged to the
+  // polling CPU's budget instead of spun, as the SPI busy wait is. Any other register access by either CPU
+  // starts the count again. DS mode only; DS_IDLE_SKIP=0 or DS_CART_POLL_SKIP=0 disables.
+  static constexpr u32 CART_POLL_STREAK = 3;
+  u32 cart_poll_streak_ = 0;
+  u32 romctrl_read_poll(Cpu cpu);
+  void cart_poll_reset() { cart_poll_streak_ = 0; }
   // Hot: every ROMCTRL/ROMDATA read.
   void cart_catch_up() { if (cart.transfer_pos < cart.transfer_len) cart_catch_up_slow(); }
   // ARM7 0x04800000-0x0480FFFF, gated on POWCNT2 bit 1.
@@ -318,23 +390,38 @@ private:
   void rtc_cmd_read();
   void rtc_cmd_write(u8 value);
   void rtc_tick();
+  void rtc_set_irq(u8 line);
+  void rtc_carry_minute();
+  void rtc_hour_written();
+  void rtc_process_irq(int type);   // 0 = minute carry, 1 = second, 2 = status register written
   void rtc_seed();              // from host local time
+  void rtc_seed_time();         // ... the date and time only
   bool rtc_host_clock_ = false; // survives reset()
+  u32  rtc_sets_ = 0;           // whole date-and-time or time writes, for the frontend to keep
+  s64  rtc_offset_s_ = 0;       // seconds added to the host's time when seeding; survives reset()
   // status1 bit 7 (power lost) clears on guest read and stays clear across
   // reset(); otherwise every reboot re-enters the setup wizard.
   bool rtc_power_lost_seen_ = false;
 public:
+  void rtc_step_second() { rtc_tick(); }   // one second of the clock, with its interrupts (tests)
   void start_rtc_clock();   // host time; also clears power-lost; survives reset()
   bool rtc_host_clock() const { return rtc_host_clock_; }
   // Re-read the host clock into a running RTC (after the host slept, which
   // emulated time does not see). No-op unless start_rtc_clock() was called.
   void resync_rtc_clock() { if (rtc_host_clock_) rtc_seed(); }
+  // The console setting its own clock (the firmware's settings, a DSi's System Settings): a count of the writes of
+  // a whole date and time or a time (not the chip's reset), so the frontend can keep what was set as an offset from
+  // the host's clock, which every seed adds (now, after a reset, a resync, a loaded state). Not in a state.
+  u32  rtc_sets() const { return rtc_sets_; }
+  s64  rtc_offset_now() const;  // the chip's date and time less the host's local time, in seconds
+  void set_rtc_offset(s64 seconds) { rtc_offset_s_ = seconds; }
   void rtc_event();
   static void grid_rtc_event(NDS& nds, u32);   // DSi interleave grid
 private:
 
   void cart_write_romctrl(u32 value);
   u32  cart_read_data();
+  void cart_write_data(u32 value, u32 mask);
   void cart_end_transfer();
   void cart_receive_word(u64 at);
   void cart_schedule_receive(u64 from);

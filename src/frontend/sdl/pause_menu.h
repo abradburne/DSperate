@@ -25,7 +25,7 @@ public:
   // What the frontend should do after update(). Save/Load act on slot();
   // Launch acts on chosen(); Delete acts on doomed_slot(). Reset restarts
   // whatever was booted; FastForward flips fast forward.
-  enum class Result : u8 { None, Resume, Save, Load, Quit, Launch, Reset, Delete, FastForward };
+  enum class Result : u8 { None, Resume, Save, Load, Quit, Launch, Reset, Delete, FastForward, PowerCycle, Swap };
 
   // Slots 0-9, and the auto state (the resume point) after them.
   static constexpr int kAutoSlot = 10;
@@ -53,6 +53,13 @@ public:
 
   // The loader cart's picker (firmware boot only).
   virtual void set_games(const std::vector<GameEntry>* games) = 0;
+  // POWER CYCLE where the console's menu can boot (PowerCycle boots it
+  // again); SWAP TO DS / SWAP TO DSi where the other console's can (swap_to:
+  // 0 none, 1 the DS, 2 the DSi; Swap boots it). A menu without the rows
+  // ignores them.
+  virtual void set_console_rows(bool /*power_cycle*/, int /*swap_to*/) {}
+  // Under OSperate's supervisor QUIT shuts the handheld down, and says so.
+  virtual void set_quit_powers_off(bool /*on*/) {}
   virtual void open_games() = 0;
   virtual const std::string& chosen() const = 0;
 

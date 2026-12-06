@@ -4,6 +4,7 @@
 #
 #   DS_ROMS=<rom dir> DS_BIOS=<bios dir> [DS_DSI=<dsi dir>] [DS_A30_TOOLCHAIN=<dir>] \
 #     tools/pgo_refresh.sh [--check] [--no-dsi] [--arm32] [--gcc N] [--native]
+#                          [--toolchain FILE [--sysroot DIR]]
 #                          [build-dir] [extra cmake args]
 #
 # --check  compares the profile's MANIFEST against this tree: the compiler and
@@ -12,7 +13,8 @@
 #          made (each edited function silently loses its profile). Exit 1 if
 #          the compiler/flags differ, 2 if only sources moved, 0 if current.
 # default  an instrumented aarch64 cross build, trained under qemu on the
-#          recorded scenes, three cart boots from frame 0 and (where the dumps are there) two DSiWare titles, writes
+#          recorded scenes, three cart boots from frame 0, five of them again through the GPU route with a
+#          raster that draws nothing, and (where the dumps are there) two DSiWare titles, writes
 #          the .gcda files into pgo/aarch64/ and a MANIFEST; then a "use" build
 #          from the committed profile in a *different* directory, reporting how
 #          many functions failed to find their profile (should be none straight
@@ -39,6 +41,15 @@
 #          sysroot means an old compiler, which means its own profile. Combine
 #          with --gcc N to pick that container's compiler and key the profile
 #          by it (see tools/pgo_refresh_container.sh, which wraps this).
+# --toolchain FILE  builds a secondary aarch64 profile with the compiler a CMake
+#          toolchain file names, such as a Buildroot build's
+#          host/share/buildroot/toolchainfile.cmake (OSperate's image: its
+#          tools/pgo-refresh.sh wraps this). Like --gcc, the profile goes in
+#          pgo/aarch64-gcc<full version>/. The training runs under qemu with
+#          the compiler's sysroot (-print-sysroot) as the target's root, or
+#          --sysroot DIR.
+#          The toolchain's own compile flags are part of the fingerprint, so
+#          pass any cache settings the real build uses as extra cmake args.
 # --arm32  builds the ARM32 (armv7l) profile into pgo/armv7l instead, with the
 #          vendored A30 toolchain and qemu-arm. It has to be that toolchain and
 #          not the dev box's arm-linux-gnueabihf: a .gcda file is tied to the
@@ -60,7 +71,7 @@
 # The training needs the real BIOS and firmware: without them the JIT
 # translates one-instruction blocks and the profile describes another program.
 set -eu
-CHECK=0; DSI=1; ARCH=aarch64; GCC=''; NATIVE=''
+CHECK=0; DSI=1; ARCH=aarch64; GCC=''; NATIVE=''; TC=''; SYSROOT=''
 while :; do
   case "${1:-}" in
     --check)  CHECK=1; shift ;;
@@ -69,18 +80,32 @@ while :; do
     --gcc)    GCC=$2; shift 2 ;;
     --native) NATIVE=1; shift ;;
     --arch)   ARCH=$2; shift 2 ;;
+    --toolchain) TC=$(realpath "$2"); shift 2 ;;
+    --sysroot)   SYSROOT=$(realpath "$2"); shift 2 ;;
     *) break ;;
   esac
 done
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-BUILD=${1:-$HERE/build/pgo-gen-$ARCH${NATIVE:+-native}${GCC:+-gcc$GCC}}; shift || true
+BUILD=${1:-$HERE/build/pgo-gen-$ARCH${NATIVE:+-native}${GCC:+-gcc$GCC}${TC:+-toolchain}}; shift || true
 # Per architecture: the toolchain that builds its release binaries, the qemu to
 # train under, and the compiler whose version goes in the MANIFEST. CMakeLists
 # derives the profile directory from CMAKE_SYSTEM_PROCESSOR, so the names here
 # are the ones it will look under.
 case $ARCH in
   aarch64)
-    if [ "$NATIVE" = 1 ]; then
+    if [ -n "$TC" ]; then
+      # The compiler and the sysroot are the toolchain file's: a plain configure tells them.
+      TOOLCHAIN=$TC
+      rm -rf "$BUILD-probe"
+      cmake -S "$HERE" -B "$BUILD-probe" -DCMAKE_TOOLCHAIN_FILE="$TC" -DDSPERATE_TESTS=OFF -DDSPERATE_PGO=OFF "$@" > /dev/null
+      # A compiler the toolchain file sets is not cached; CMake records it here either way.
+      PGO_CXX=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$BUILD-probe"/CMakeFiles/*/CMakeCXXCompiler.cmake)
+      [ -x "$PGO_CXX" ] || { echo "$TC: no C++ compiler found"; exit 1; }
+      [ -n "$SYSROOT" ] || SYSROOT=$("$PGO_CXX" -print-sysroot)
+      rm -rf "$BUILD-probe"
+      [ -d "$SYSROOT" ] || { echo "no sysroot for qemu: give --sysroot DIR"; exit 1; }
+      Q="qemu-aarch64-static -L $SYSROOT"
+    elif [ "$NATIVE" = 1 ]; then
       [ "$(uname -m)" = aarch64 ] || { echo "--native needs an aarch64 host (this is $(uname -m))"; exit 1; }
       TOOLCHAIN=""; Q=""
       PGO_CXX=g++${GCC:+-$GCC}
@@ -106,7 +131,7 @@ esac
 # directory CMakeLists prefers when a build uses that compiler; the default
 # profile keeps the plain pgo/<arch>.
 PROFILE="$HERE/pgo/$ARCH"
-[ -z "$GCC" ] || PROFILE="$PROFILE-gcc$("$PGO_CXX" -dumpfullversion)"
+[ -z "$GCC$TC" ] || PROFILE="$PROFILE-gcc$("$PGO_CXX" -dumpfullversion)"
 CONF=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DDSPERATE_TESTS=OFF -DDSPERATE_PGO_DIR="$PROFILE")
 if [ -n "$TOOLCHAIN" ]; then
   CONF+=(-DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" ${GCC:+-DDS_CROSS_GCC=$GCC})
@@ -189,7 +214,23 @@ train nsmb   --frames 1500 "$DS_ROMS/New Super Mario Bros..nds" &
 # the scene again then (--record with --load-state keeps the start frame).
 train ghontour --guitar-grip --save "$HERE/scenes/ghontour.sav" --load-state "$HERE/scenes/ghontour.dss" \
   --replay "$HERE/scenes/ghontour.dsin" --frames 1200 "$DS_ROMS/Guitar Hero - On Tour.nds" &
-SCENES="mlbis sm64 etody dbori meteos gsdd st nsmb ghontour"
+# The GPU route's side of the CPU: the geometry stream and the list built from it, the texture arena, the submit
+# thread, and the 2D engines' split compose with its merge from the record (display captures above all: Golden
+# Sun and Spirit Tracks capture every frame). No GPU answers under qemu, so the raster is the one that draws
+# nothing (DS_GPU3D_API=null, gpu_raster.cpp), which is the same for the Vulkan and the OpenGL ES raster, and
+# DS_SPLIT3D=present runs the split with no presenter. Without these runs all of that was built cold, and a
+# PGO build was the slower one with GPU 3D on (Golden Sun's title: 555-566 of 1500 frames over 16.7 ms against
+# 107-113 unprofiled, 2026-11-20). The scenes are ones above again, so both routes weigh in the profile.
+# Once each is enough: four times each measured 0.2-0.3 ms better on Golden Sun's title on the RG DS Plus, inside
+# the runs' own spread (42-53 against 47-59 frames of 1500 over 16.7 ms), and a run of the instrumented build on
+# the device itself did no better either.
+train_gpu() { echo "  train: $1"; shift; DS_GPU3D_API=null DS_SPLIT3D=present $Q "$G" "${C[@]}" --gpu3d "$@" > /dev/null 2>&1 || echo "  (run failed: $*)"; }
+train_gpu gpu-gsdd  --frames 2400 "$DS_ROMS/Golden Sun - Dark Dawn.nds" &
+train_gpu gpu-st    --frames 2400 "$DS_ROMS/Legend of Zelda, The - Spirit Tracks.nds" &
+train_gpu gpu-nsmb  --frames 1500 "$DS_ROMS/New Super Mario Bros..nds" &
+train_gpu gpu-sm64  --replay "$HERE/scenes/sm64.dsin"  --frames 600 "$DS_ROMS/Super Mario 64 DS.nds" &
+train_gpu gpu-dbori --replay "$HERE/scenes/dbori.dsin" --frames 600 "$DS_ROMS/Dragon Ball - Origins.nds" &
+SCENES="mlbis sm64 etody dbori meteos gsdd st nsmb ghontour gpu-gsdd gpu-st gpu-nsmb gpu-sm64 gpu-dbori"
 if [ $DSI_OK = 1 ]; then
   # BIOS-only DSiWare: the launcher's hand-off is emulated over a synthetic
   # NAND, so this needs the four BIOS dumps and the DSi firmware but no NAND
@@ -231,7 +272,12 @@ ninja -C "$VBUILD" > "$VBUILD/pgo-warnings.log" 2>&1 || { tail -20 "$VBUILD/pgo-
 # and the two fallbacks (miniz's inflate, the reference kernels). What matters
 # is whether anything *outside* those groups went untrained -- that is a scene
 # that stopped running, and it used to hide behind a count.
-UNTRAINED='src/frontend/sdl/|rcheevos|cheevos|tools#|miniz|kernels_ref'
+# Five more are the SDL frontend's alone though they are built elsewhere: the window layout and the display tier
+# choice (src/frontend/video), the menu's translations (src/frontend/i18n), the table of games that read a
+# GBA cartridge (core/slot2/compat.cpp: only the frontend's slot-2 prompt asks it), and the console's output
+# stage (core/spu/output_filter.cpp: audio.hw_filter runs it in the frontend's audio path).
+# The DSi owner-settings sync (core/io/dsi_user_sync.cpp) runs once a boot, and headless only with --dsi-user-sync.
+UNTRAINED='src/frontend/sdl/|src#frontend#video#|src#frontend#i18n#|slot2#compat|spu#output_filter|rcheevos|cheevos|tools#|miniz|kernels_ref|dsi_user_sync'
 missing=$(grep -c "data file not found" "$VBUILD/pgo-warnings.log" || true)
 unexpected=$(grep "data file not found" "$VBUILD/pgo-warnings.log" | grep -cE -v "$UNTRAINED" || true)
 mismatch=$(grep -c "control flow of function" "$VBUILD/pgo-warnings.log" || true)   # "source locations ... changed" is benign: the counts still apply

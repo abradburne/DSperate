@@ -36,6 +36,26 @@ void test_root_rows() {
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Reset);         // row 4
   m.input(press(B::BTN_DOWN));
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Quit);          // row 5
+
+  // POWER CYCLE and SWAP between RESET and QUIT once the frontend offers them; gone in a network session.
+  Menu c;
+  c.set_console_rows(true, 2);
+  c.set_open(true);
+  for (int i = 0; i < 5; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::PowerCycle);    // row 5
+  c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Swap);          // row 6
+  c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);          // row 7
+  c.set_console_rows(false, 0);
+  c.set_open(true);
+  for (int i = 0; i < 5; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);
+  c.set_console_rows(true, 1);
+  c.set_network_session(true);
+  c.set_open(true);
+  for (int i = 0; i < 9; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);          // no state, reset or console rows
 }
 
 // The slot page's delete mode: Y in, A arms a used slot, A again deletes it.
@@ -1036,6 +1056,16 @@ void test_setting_steps() {
   const ds::sdl::Setting& fl = find("emu.autosave");
   CHECK(ds::sdl::step_value(fl, "false", +1, h) == "true");
   CHECK(ds::sdl::step_value(fl, "true", +1, h) == "false");
+  // ANTI-ALIASING is off / on; the old enhanced mode's word in a file shows as on.
+  const ds::sdl::Setting* aap = nullptr;
+  for (int i = 0; i < ds::sdl::settings_count(ds::sdl::kVideoSettings); ++i)
+    if (!std::strcmp(ds::sdl::kVideoSettings[i].key, "video.aa")) aap = &ds::sdl::kVideoSettings[i];
+  CHECK(aap != nullptr);
+  const ds::sdl::Setting& aa = aap ? *aap : fl;
+  CHECK(ds::sdl::display_value(aa, "enhanced") == ds::sdl::display_value(aa, "true"));
+  CHECK(ds::sdl::display_value(aa, "enhanced") != ds::sdl::display_value(aa, "false"));
+  CHECK(ds::sdl::step_value(aa, "enhanced", +1, h) == "false");
+  CHECK(ds::sdl::step_value(aa, "false", +1, h) == "true");
   // GAME SPEED is a whole percent in the file, as --speed and the frontend
   // read it. As a 0..1 percent row it showed 100 as 10000% and wrote 1.
   const ds::sdl::Setting& sp = find("emu.speed");
@@ -1201,14 +1231,16 @@ void test_network_features_row() {
   for (int i = 0; i < ds::sdl::settings_count(t); ++i)
     if (!std::strcmp(t[i].key, "wifi.dns")) dns = &t[i];
   CHECK(dns != nullptr);
-  CHECK(dns->type == ds::sdl::Setting::Type::Pick && dns->nchoices == 2);
+  CHECK(dns->type == ds::sdl::Setting::Type::Pick && dns->nchoices == 3);
   CHECK(dns->depends == ds::sdl::Dep::NetInternet);
   CHECK(dns->flags & ds::sdl::FlagRestart);
   // Wiimmfi by default: Nintendo's own servers are gone, so the host's
   // resolver -- what a real DS used -- reaches nothing.
   CHECK(ds::sdl::default_value(*dns) == "wiimmfi");
-  CHECK(ds::sdl::step_value(*dns, "wiimmfi", +1, h) == "host");
+  CHECK(ds::sdl::step_value(*dns, "wiimmfi", +1, h) == "wiilink");
+  CHECK(ds::sdl::step_value(*dns, "wiilink", +1, h) == "host");
   CHECK(ds::sdl::step_value(*dns, "host", +1, h) == "wiimmfi");
+  CHECK(ds::sdl::display_value(*dns, "wiilink") == "WIILINK");
   CHECK(ds::sdl::display_value(*dns, "wiimmfi") == "WIIMMFI");
   // The DNS row is not one of the rows a session greys out: it is a setting
   // for the session, not one the session forbids.

@@ -3,6 +3,10 @@ add_executable(test_page_table page_table_test.cpp)
 target_link_libraries(test_page_table PRIVATE dsperate_core)
 add_test(NAME page_table COMMAND test_page_table)
 
+add_executable(test_timing_share timing_share_test.cpp)
+target_link_libraries(test_timing_share PRIVATE dsperate_core)
+add_test(NAME timing_share COMMAND test_timing_share)
+
 add_executable(test_scheduler scheduler_test.cpp)
 target_link_libraries(test_scheduler PRIVATE dsperate_core)
 add_test(NAME scheduler COMMAND test_scheduler)
@@ -31,7 +35,7 @@ add_executable(test_lcd_shader lcd_shader_test.cpp)
 target_link_libraries(test_lcd_shader PRIVATE dsperate_frontend_video)
 add_test(NAME lcd_shader COMMAND test_lcd_shader)
 
-add_executable(test_io io_test.cpp)
+add_executable(test_io io_test.cpp ../src/frontend/sdl/host_battery.cpp ../src/frontend/sdl/power_key.cpp ../src/frontend/sdl/host_backlight.cpp ../src/frontend/sdl/host_leds.cpp ../src/frontend/sdl/volume_keys.cpp ../src/frontend/sdl/headphone_jack.cpp)
 target_link_libraries(test_io PRIVATE dsperate_core)
 add_test(NAME io COMMAND test_io)
 
@@ -39,9 +43,20 @@ add_executable(test_sleep sleep_test.cpp)
 target_link_libraries(test_sleep PRIVATE dsperate_core)
 add_test(NAME sleep COMMAND test_sleep)
 
+add_executable(test_dsp_aac dsp_aac_test.cpp)
+target_link_libraries(test_dsp_aac PRIVATE dsperate_core)
+add_test(NAME dsp_aac COMMAND test_dsp_aac)
 add_executable(test_cart_save cart_save_test.cpp)
 target_link_libraries(test_cart_save PRIVATE dsperate_core)
 add_test(NAME cart_save COMMAND test_cart_save)
+
+add_executable(test_state_load state_load_test.cpp)
+target_link_libraries(test_state_load PRIVATE dsperate_core)
+add_test(NAME state_load COMMAND test_state_load)
+
+add_executable(test_state_roundtrip state_roundtrip_test.cpp)
+target_link_libraries(test_state_roundtrip PRIVATE dsperate_core)
+add_test(NAME state_roundtrip COMMAND test_state_roundtrip)
 
 add_executable(test_slot2 slot2_test.cpp)
 target_link_libraries(test_slot2 PRIVATE dsperate_core)
@@ -54,6 +69,7 @@ add_test(NAME gpu3d COMMAND test_gpu3d)
 add_executable(test_fastmem fastmem_test.cpp)
 target_link_libraries(test_fastmem PRIVATE dsperate_core)
 add_test(NAME fastmem COMMAND test_fastmem)
+set_tests_properties(fastmem PROPERTIES SKIP_RETURN_CODE 77)   # no shared memory on the host: reported as skipped
 
 add_executable(test_div64 div64_test.cpp)
 target_link_libraries(test_div64 PRIVATE dsperate_core)
@@ -91,6 +107,9 @@ endif()
 add_executable(test_spu spu_test.cpp)
 target_link_libraries(test_spu PRIVATE dsperate_core)
 add_test(NAME spu COMMAND test_spu)
+add_executable(test_output_filter output_filter_test.cpp)
+target_link_libraries(test_output_filter PRIVATE dsperate_core)
+add_test(NAME output_filter COMMAND test_output_filter)
 
 add_executable(test_aes aes_test.cpp)
 target_link_libraries(test_aes PRIVATE dsperate_core)
@@ -112,6 +131,17 @@ add_test(NAME menu COMMAND test_menu)
 add_executable(test_config config_test.cpp ../src/frontend/sdl/config.cpp)
 target_link_libraries(test_config PRIVATE dsperate_core)
 add_test(NAME config COMMAND test_config)
+
+# Which file a battery save is in (.sav / .dsv / .srm), and RetroArch's rzip.
+add_executable(test_save_file save_file_test.cpp ../src/frontend/sdl/save_file.cpp)
+target_link_libraries(test_save_file PRIVATE dsperate_core)
+add_test(NAME save_file COMMAND test_save_file)
+
+# The microphone queue, also frontend code (header only): bursty capture in,
+# one steady frame of samples out.
+add_executable(test_mic_queue mic_queue_test.cpp)
+target_link_libraries(test_mic_queue PRIVATE dsperate_core)
+add_test(NAME mic_queue COMMAND test_mic_queue)
 
 # Input, for the menu's way back from a broken binding: the fallback layer and
 # the reachability warning both have to stay silent under the defaults, which
@@ -187,38 +217,60 @@ if(DSPERATE_NET)
   add_executable(test_slirp_driver slirp_driver_test.cpp)
   target_link_libraries(test_slirp_driver PRIVATE dsperate_net)
   add_test(NAME slirp_driver COMMAND test_slirp_driver)
+  add_executable(test_lan_mp lan_mp_test.cpp)
+  target_link_libraries(test_lan_mp PRIVATE dsperate_net)
+  add_test(NAME lan_mp COMMAND test_lan_mp)
 endif()
 
 add_executable(test_nand_fs nand_fs_test.cpp)
 target_link_libraries(test_nand_fs PRIVATE dsperate_core)
 add_test(NAME nand_fs COMMAND test_nand_fs)
 
+# The owner's settings between a DSi firmware and its NAND's TWLCFG, on a made-up NAND.
+add_executable(test_dsi_user_sync dsi_user_sync_test.cpp)
+target_link_libraries(test_dsi_user_sync PRIVATE dsperate_core)
+add_test(NAME dsi_user_sync COMMAND test_dsi_user_sync)
+
 add_executable(test_sd_card sd_card_test.cpp)
 target_link_libraries(test_sd_card PRIVATE dsperate_core)
 add_test(NAME sd_card COMMAND test_sd_card)
+
+# DSPERATE_HWCPIPE_DIR=<HWCPipe checkout>: Mali hardware counters in the
+# raster probes (hwc_probe.h, DS_PROBE_HWC=1). Off unless given.
+set(DSPERATE_HWCPIPE_DIR "" CACHE PATH "HWCPipe source tree for the probes' Mali counters (optional)")
+if(DSPERATE_HWCPIPE_DIR)
+  set(HWCPIPE_WERROR OFF CACHE BOOL "" FORCE)
+  add_subdirectory(${DSPERATE_HWCPIPE_DIR} hwcpipe EXCLUDE_FROM_ALL)
+endif()
+function(dsperate_probe_hwc target)
+  if(DSPERATE_HWCPIPE_DIR)
+    target_link_libraries(${target} PRIVATE hwcpipe)
+    target_compile_definitions(${target} PRIVATE DSPERATE_HWCPIPE=1)
+  endif()
+endfunction()
+
+# The same probe on the OpenGL ES raster (gl/gl_lean.h), for Vulkan-less devices (the RG35XX SP). Not a test.
+if(DSPERATE_GLES)
+  add_executable(gles_probe gles_probe.cpp)
+  target_link_libraries(gles_probe PRIVATE dsperate_core ${CMAKE_DL_LIBS})   # libEGL / libGLESv2 are dlopen'd
+  dsperate_probe_hwc(gles_probe)
+endif()
 
 # GPU raster probe (gpu-raster branch): times a recorded frame on the Vulkan raster. Not a test.
 if(DSPERATE_VULKAN AND DSPERATE_VULKAN_INCLUDE)   # the headers may be missing on a build host (CI), which switches the raster off
   add_executable(vk_probe vk_probe.cpp)
   target_link_libraries(vk_probe PRIVATE dsperate_core ${CMAKE_DL_LIBS})   # the Vulkan loader is dlopen'd; a static-libstdc++ toolchain needs dl named here
   target_include_directories(vk_probe PRIVATE ${DSPERATE_VULKAN_INCLUDE})
+  dsperate_probe_hwc(vk_probe)
 endif()
 
-# RGA probe (gpu-raster branch): times the Rockchip 2D scaler (V4L2 mem2mem) on a dma-buf frame. Device-only, not a test.
 include(CheckIncludeFileCXX)
 check_include_file_cxx(linux/dma-buf.h DSPERATE_HAVE_DMABUF_H)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_executable(rga_probe rga_probe.cpp ${PROJECT_SOURCE_DIR}/src/frontend/sdl/dmaheap.cpp)
-  target_include_directories(rga_probe PRIVATE ${PROJECT_SOURCE_DIR}/src)
   # Per-source costs of the scanout dma-bufs (every /dev/dma_heap/*, udmabuf, DRM dumb): allocation, CPU
   # writes, cache sync, KMS import. Device-only, not a test.
   add_executable(dmabuf_probe dmabuf_probe.cpp ${PROJECT_SOURCE_DIR}/src/frontend/sdl/dmaheap.cpp)
   target_include_directories(dmabuf_probe PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  # Integer nearest scaling from 1:1 RGA jobs (stride and rotation tricks); --sim checks the geometry anywhere.
-  # Wants the dma-buf UAPI header, which the A30's sysroot (glibc 2.23) lacks: skipped there (the present probes too).
-  if(DSPERATE_HAVE_DMABUF_H)
-    add_executable(rga_nearest_probe rga_nearest_probe.cpp)
-  endif()
 endif()
 
 # GPU present probe: the fragment present against a nearest blit into imported dma-bufs. Device-only, not a test.

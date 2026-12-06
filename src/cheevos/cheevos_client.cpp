@@ -236,6 +236,13 @@ bool Client::start(std::string& err, const std::string& outbox) {
   rc_client_enable_logging(c, verbose() ? RC_CLIENT_LOG_LEVEL_VERBOSE : RC_CLIENT_LOG_LEVEL_WARN, &rc_log);
   rc_client_set_event_handler(c, &rc_event_handler);
 
+  // DS_CHEEVOS_HOST: send requests to another server ("host:port" or a full
+  // http(s):// URL; no scheme means http). spruce points it at its local
+  // RAOfflineProxy. After enable_logging so the verbose log shows the host.
+  if (const char* h = std::getenv("DS_CHEEVOS_HOST")) {
+    if (*h) rc_client_set_host(c, h);
+  }
+
   if (!outbox.empty()) {
     std::string oerr;
     if (!m.outbox.open(outbox, oerr)) WLOG("unlocks earned offline will not outlast this run: %s\n", oerr.c_str());

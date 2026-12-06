@@ -96,12 +96,47 @@ WindowPlan plan_window(const WindowProbe& p) {
       // there *succeeds* by quietly building a GLES renderer, the cost Kms avoids.
       if (kms && !dm_forbidden) w.order.push_back(Sink::Kms);
       if (wayland && !dm_forbidden) w.order.push_back(Sink::Dmabuf);
-      w.order.push_back(Sink::Surface);
+      // Wayland's shm surface is the slowest route measured (the compositor
+      // uploads it while emulation wants every core): the renderer is the
+      // fallback there, unless the picture is rotated, which only the
+      // scanline sinks apply. video.sink = surface still asks for it.
+      // KMSDRM's surface on a large panel loses to the renderer too (kSurfaceMaxPanelPx).
+      const bool big_kms = kms && p.panel_px > kSurfaceMaxPanelPx;
+      if ((!wayland && !big_kms) || p.rotated || !p.scanline_env.empty()) w.order.push_back(Sink::Surface);
     }
   }
   w.order.push_back(Sink::Renderer);
   if (w.required) w.required = std::any_of(w.order.begin(), w.order.end(), [](Sink s) { return s == Sink::Kms || s == Sink::Dmabuf; });
   return w;
+}
+
+int pick_kms_mode(const std::vector<ModeSize>& modes, int w, int h, bool* turned) {
+  if (turned) *turned = false;
+  if (w <= 0 || h <= 0) return -1;
+  for (size_t i = 0; i < modes.size(); ++i)
+    if (modes[i].w == static_cast<u32>(w) && modes[i].h == static_cast<u32>(h)) return static_cast<int>(i);
+  if (turned && w != h)
+    for (size_t i = 0; i < modes.size(); ++i)
+      if (modes[i].w == static_cast<u32>(h) && modes[i].h == static_cast<u32>(w)) { *turned = true; return static_cast<int>(i); }
+  return -1;
+}
+
+int sdl_panel_turn(const std::string& cmdline) {
+  for (size_t at = cmdline.find("fbcon="); at != std::string::npos; at = cmdline.find("fbcon=", at + 1)) {
+    if (at && cmdline[at - 1] != ' ') continue;
+    const size_t end = cmdline.find_first_of(" \n", at);
+    const std::string arg = cmdline.substr(at + 6, end == std::string::npos ? std::string::npos : end - at - 6);
+    // fbcon takes comma-separated options: rotate:N among them.
+    for (size_t o = 0; o < arg.size();) {
+      const size_t c = arg.find(',', o);
+      const std::string opt = arg.substr(o, c == std::string::npos ? std::string::npos : c - o);
+      if (opt == "rotate:1") return 90;
+      if (opt == "rotate:3") return 270;
+      if (c == std::string::npos) break;
+      o = c + 1;
+    }
+  }
+  return 270;
 }
 
 } // namespace ds::frontend

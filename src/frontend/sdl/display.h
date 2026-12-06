@@ -15,6 +15,7 @@
 #include "gl_present.h"
 
 #include <SDL2/SDL.h>
+#include <algorithm>
 
 #include <memory>
 #include <string>
@@ -67,15 +68,17 @@ public:
   bool gl_present() const { return glp_ != nullptr; }   // each screen a texture, scaled on the GPU
   void draw_gl_now(const u32* const fb[SCREENS]) { if (glp_) { glp_->set_lat_screen(only_screen_ > 0); glp_->draw_now(views_, nviews_, fb); latlog::swapped(only_screen_ > 0); } }   // on the present thread
   bool shows(int screen) const { for (int i = 0; i < nviews_; ++i) if (views_[i].shown && views_[i].screen == screen) return true; return false; }
-  // `edges`: the edge cut's planes for fb (core/gpu/edge_cut.h), or null.
-  // Only a Vulkan present cuts; the others ignore them.
-  void draw(const u32* const fb[SCREENS], const EdgePlanes* edges = nullptr);
+  // `merge`: the 3D merge for fb (video/presenter.h), or null; only for a
+  // window merge3d_ok() said yes to before the frame was drawn.
+  void draw(const u32* const fb[SCREENS], const Merge3D* merge = nullptr);
   // The frame loop's present: each GPU-presenting window of `ds` takes the
   // frame on the present thread (present_thread.h) and this returns once the
   // frame is copied out, so `fb` may change straight after. The others draw
   // here, as draw() does. Every other call on a window waits for its present
   // first, so none of them sees one half done.
-  static void draw_async(Display* const ds[], int n, const u32* const fb[SCREENS], const EdgePlanes* edges = nullptr);
+  // `held`: per screen, fb[s] (and the merge's words for it) stay as they are until the draw_async after next
+  // (the core's handed frame, Gpu::hand_frame): shown from where they are instead of from a copy.
+  static void draw_async(Display* const ds[], int n, const u32* const fb[SCREENS], const Merge3D* merge = nullptr, const bool* held = nullptr);
 
   // Per-scanline scaling: the core scales each line into place as it's
   // produced, straight into the window surface or a scanout tier's buffer
@@ -90,7 +93,8 @@ public:
   // a dimmed grid applies from 1x instead. See grid_on().
   // `xrun_plain`: the nearest map before chunky rewrote it into pairs/cells.
   // `y_lo`/`y_hi`: rect rows inside the buffer; only cropped under integer overscale.
-  struct Target { u32* px; u32 pitch; u32 h; const u16* xrun; const u8* seam_w; const u16* lin_sx; const u8* lin_wx; bool grid; const u16* xrun_plain; u32 y_lo = 0, y_hi = 0; };
+  // plain: this screen is scaled nearest with no picture effects (video.small_screen_fx off on the smaller view).
+  struct Target { u32* px; u32 pitch; u32 h; const u16* xrun; const u8* seam_w; const u16* lin_sx; const u8* lin_wx; bool grid; const u16* xrun_plain; u32 y_lo = 0, y_hi = 0; bool plain = false; };
 
   bool scaling() const { return scaled_; }
   // Leave GPU present for scanline scaling (dual-window: when the other window
@@ -129,7 +133,7 @@ public:
   void set_page(bool on);
   // On the display-engine tier, chunky is applied by the scanline scaler at
   // 1:1 then rotated; grid/seams/bilinear need panel pixels and are off there.
-  // The GPU presenters (Vulkan, RGA) take chunky the same way: the core draws
+  // The GPU presenter takes chunky the same way: the core draws
   // the cells at 1:1 into src_side_ (source_targets), presented in place of
   // the core's frame (source_frame); their grid, seams and bilinear are their own.
   bool effects_at_source() const { return (disp_ != nullptr && scaled_) || src_gpu_; }
@@ -142,14 +146,24 @@ public:
   bool chunky_on(int screen) const { return src_chunky_[screen]; }
   void set_grid_strength(double s) { grid_strength_ = s; }   // 0..1; dimmed grid is an overlay, needs no seam-adjacent room
   // video.lcd_shader (frontend/video/lcd_shader.h), at the grid's strength.
-  // The GLES present draws every look; the Vulkan present the grid, and the
-  // others at whole-number scales; every other tier, and the Vulkan present
-  // between whole-number scales, draws the grid in their place. Off: no grid
-  // either. Set before open().
+  // The GLES present draws every look; every other tier, the Vulkan present
+  // included, draws the grid in their place. Off: no grid either. Set before
+  // open().
   void set_lcd_shader(frontend::LcdShader s) { lcd_shader_ = s; }
+  // video.small_screen_fx: false shows the smaller of two screens (the PiP inset, a dominant layout's second
+  // screen) plain, nearest with no grid, seams, bilinear or chunky. Colour correction stays on both: it is the
+  // screens' colours, not an effect of the panel. No effect on the display-engine tier (one layer, one filter).
+  void set_small_screen_fx(bool on);
+  bool plain_screen(int screen) const {
+    if (small_fx_ || disp_) return false;
+    const View* me = nullptr; const View* other = nullptr;
+    for (int i = 0; i < nviews_; ++i) (views_[i].screen == screen ? me : other) = &views_[i];
+    return me && other && me->shown && other->shown && static_cast<long>(me->rect.w) * me->rect.h < static_cast<long>(other->rect.w) * other->rect.h;
+  }
   // Whether the LCD grid applies to `screen`'s view: panel cells, or >=2x
   // for the full grid and >=1x for a dimmed one (see Target::grid).
   bool grid_on(int screen) const {
+    if (plain_screen(screen)) return false;
     if (cells_[screen].x.cells) return true;
     const int need = grid_strength_ >= 1.0 ? 2 : 1;
     for (int i = 0; i < nviews_; ++i) if (views_[i].screen == screen) return views_[i].rect.w >= need * static_cast<int>(SCREEN_W);
@@ -158,13 +172,30 @@ public:
   // GPU present stage (gpu_present.h): on a dma-buf scanout tier, a compute
   // dispatch lays 256x192 frames into the tier's buffer via Vulkan, replacing
   // the scanline scaler where the import works. Set before open().
-  // video.gpu_present: Auto tries the RGA (the Rockchip 2D accelerator, which
-  // leaves the GPU to the 3D layer) and then Vulkan; Rga and Vulkan are that one only.
-  enum class GpuPresentMode : u8 { Auto, Rga, Vulkan };
-  void set_gpu_present(bool on, GpuPresentMode mode = GpuPresentMode::Auto) { gpu_wanted_ = on; gpu_mode_ = mode; }
+  void set_gpu_present(bool on) { gpu_wanted_ = on; }
   bool gpu_present() const { return gpu_ != nullptr; }
-  bool rga_present() const { return gpu_ && gpu_->kind() == FramePresenter::Kind::Rga; }   // no seams or chunky
+  // A present the present thread can take: a GPU presenter, or the renderer
+  // with its GL context handed to that thread (open_renderer).
+  bool async_present() const { return gpu_ != nullptr || ren_threaded_; }
   bool vk_present() const { return gpu_ && gpu_->kind() == FramePresenter::Kind::Vulkan; }
+  // The Vulkan present can put the 3D layer into any screen this window
+  // shows (Merge3D): its views sample nearest and nothing corrects colours
+  // or draws cells before the merge.
+  bool merge3d_ok() const;
+  // What keeps the window from merging it, for the menu's GPU 3D SCALE row.
+  enum class MergeBlock : u8 { None, NoVulkanPresent, ChunkySource };
+  MergeBlock merge3d_block() const;
+  // Where `screen` shows in this window, in the canvas's coordinates; false if it does not.
+  bool screen_rect(int screen, frontend::Rect& out) const {
+    for (int i = 0; i < nviews_; ++i) if (views_[i].shown && views_[i].screen == screen) { out = views_[i].rect; return true; }
+    return false;
+  }
+  // The largest scale a shown view reaches in half units, rounded up (a 640x480 view: 5, 2.5x): no finer 3D image shows more on this window.
+  int max_view_scale2() const {
+    int m = 2;
+    for (int i = 0; i < nviews_; ++i) if (views_[i].shown) m = std::max({m, (2 * views_[i].rect.w + static_cast<int>(SCREEN_W) - 1) / static_cast<int>(SCREEN_W), (2 * views_[i].rect.h + static_cast<int>(SCREEN_H) - 1) / static_cast<int>(SCREEN_H)});
+    return m;
+  }
   // Colour correction for the Vulkan present to apply as it uploads the
   // frames (Gpu::colour_lut), or null; ignored by every other route, where
   // the core corrects.
@@ -254,6 +285,9 @@ private:
   void build_scale();          // pick up the window surface and rebuild the x-map
   bool out_size(int& w, int& h) const;   // renderer output, or the surface in scaled mode (logical under rotation)
   bool rotated() const { return rot_ == 90 || rot_ == 270; }   // logical and presented sizes differ
+  // The window's size as it is presented. SDL's own, but under an SDL that reports the panel turned (turned_)
+  // the window is the logical side and the scanout buffer the panel's.
+  void presented_size(int& w, int& h) const;
   // Points the frame at the logical staging buffer under rotation, clearing
   // what the last frame left; the presented buffer is kept for present().
   void take_frame(u32* px, u32 stride, int w, int h, int idx, Target out[SCREENS]);
@@ -264,12 +298,16 @@ private:
 
   SDL_Window*   win_ = nullptr;
   SDL_Renderer* ren_ = nullptr;
+  bool ren_threaded_ = false;           // every renderer call runs on the present thread
+  bool ren_fallback_ = false;           // the renderer stands in for a scanout sink that would not open
+  void draw_renderer(const u32* const fb[SCREENS]);
   SDL_Texture*  tex_[SCREENS] = {nullptr, nullptr};
   SDL_Texture*  pic_tex_ = nullptr;   // draw_picture's on the renderer tier
   int           pic_w_ = 0, pic_h_ = 0;
   bool gl_wanted_ = false;
   std::unique_ptr<GlPresent> glp_;
   View          views_[SCREENS] = {};
+  bool          small_fx_ = true;      // video.small_screen_fx
   int           nviews_ = SCREENS;
   int           only_screen_ = -1;
   bool          upper_panel_ = false;   // dual-window: this window is the upper panel
@@ -286,6 +324,8 @@ private:
   bool              scaled_ = false;
   int               rot_wanted_ = 0;      // set_rotation(); DS_ROTATE otherwise
   int               rot_ = 0;             // in effect on the scanline tiers
+  bool              turned_ = false;      // KMS under an SDL that reports the panel turned: rot_ is SDL's turn plus the one asked for
+  int               ptr_rot_ = 0;         // under turned_, the turn asked for: the one between SDL's pointer frame and ours
   int               phys_w_ = 0, phys_h_ = 0;   // the presented buffer's size (scaled_w_/h_ are logical)
   std::vector<u32>  stage_;               // the logical frame under rotation
   u32*              phys_px_ = nullptr;   // the presented buffer this frame, under rotation
@@ -302,15 +342,19 @@ private:
   int               disp_divisor_ = 1;   // the divisor build_source_scale chose, restored after a page
   bool              page_ = false;
   std::unique_ptr<ScanoutOut> out_;     // tier 1; null on the surface tier
+public:
+  // What reached the panel, as the scanout tier is told (ScanoutOut::shown).
+  ScanoutOut::Shown shown() const { return out_ ? out_->panel_shown() : ScanoutOut::Shown{}; }
+  void shown_reset() { if (out_) out_->panel_shown_reset(); }
+private:
   bool              gpu_wanted_ = false;
-  GpuPresentMode    gpu_mode_ = GpuPresentMode::Auto;
   std::unique_ptr<FramePresenter> gpu_; // a GPU presenter (on top of out_ for the import one); null: software
   bool try_gpu_present();               // after out_ opened: import its buffers, switch draw() over
   // One frame for gpu_, taken on this thread (the window's size, the views,
   // the overlay's rect) so it can be presented on another.
   struct GpuFrame { FramePresenter* p = nullptr; FramePresenter::View v[SCREENS]; int n = 0; FramePresenter::Params params; };
   bool prepare_gpu(GpuFrame& f);        // false: nothing to present (the presenter was lost)
-  void draw_gpu(const u32* const fb[SCREENS], const EdgePlanes* edges);
+  void draw_gpu(const u32* const fb[SCREENS], const Merge3D* merge);
   mutable u64       job_ = 0;             // present thread ticket of this window's last frame; 0 once waited for
   void sync() const;                    // wait for it
   SDL_Surface*      surf_ = nullptr;    // window surface; owned by SDL

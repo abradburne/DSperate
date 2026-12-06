@@ -70,7 +70,12 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   hardware. Compiled Vulkan pipelines are cached on disk, so later starts and
   AA switches are quick. The software rasteriser stays the exact reference and
   the fallback: what the GPU draws may differ from it within reason, never in
-  what is on screen.
+  what is on screen. With the Vulkan raster and the Vulkan present,
+  `video.gpu3d_scale` (`--gpu3d-scale`, the GPU 3D SCALE menu row) draws the 3D
+  at up to two or four times the DS's resolution (no finer than the largest
+  view shows): the 2D layers stay at the DS's and
+  the present merges them with the finer 3D image, also where the game shows
+  a captured 3D frame again; the game itself reads a 1x copy.
 - **Sound.** All sixteen SPU channels (PCM8/16, ADPCM, PSG, noise) and capture
   units, mixed at the console's real 32728.5 Hz. The frontend paces from its own
   frame limiter at the console's rate, not from the audio queue, and keeps the
@@ -80,7 +85,7 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   `bios7.bin`, `firmware.bin`, never provided here) unlock the firmware menu and
   exact timing.
 
-### Nintendo DSi (experimental)
+### Nintendo DSi
 
 - **DSiWare without a NAND.** A `.nds` or `.cia` DSiWare title runs with only the
   BIOS dumps (all four: DS and DSi): DSperate synthesises the console, its
@@ -92,9 +97,18 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   can be started directly through NAND title shortcuts.
 - **DSi hardware.** SD card slot backed by a host folder (synced back, deletions
   included), microphone, DSi Wi-Fi, PictoChat, and Download Play from the Menu.
+  The cameras see a still: a picture from `paths.dsi_photos` picked under DS
+  OPTIONS in the menu, or colour bars. There is no live camera.
 - **Save states, the recompiler, idle skip and fastmem** all work in DSi sessions.
-- **Not yet:** the DSP (titles that start it warn, and camera or DSP audio apps
-  will not work) and DSi-enhanced carts in DSi mode (they run as DS games).
+- **DSi-enhanced game cards** run as the DS games they also are. With
+  `emu.dsi_enhanced` (DSI ENHANCED GAMES in the menu, best set per game) and the
+  DSi BIOS pair they run as a DSi, booted straight from the card. Heavier: the
+  DSi's CPU is twice as fast.
+- **The DSP.** The three programs Nintendo's SDK gave games (AAC, G711,
+  graphics) run as melonDS's high-level rewrites, with AAC decoded by FAAD2. Any
+  other DSP program runs on teakra, exactly and far slower than real time on a
+  handheld (the frontend says so). The DSi Sound app starts and reaches its menu;
+  its two modes do not load yet.
 
 ### Local wireless and internet
 
@@ -102,7 +116,8 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   be melonDS: `--lan-host`, `--lan-join`, or `--netplay` to join whoever is on
   the LAN or host otherwise. Multiplayer and Download Play work, across devices.
 - **Internet** through the emulated access point over a user-mode TCP/IP stack
-  (vendored libslirp; no privileges). Wiimmfi connects.
+  (vendored libslirp; no privileges). Wiimmfi connects, and WiiLink
+  (`--dns wiilink`, or DNS in the menu) is there as a second revival.
 - **NETWORK FEATURES** in the pause menu turns a session on or off mid-run. While
   one is live, the speed knobs, fast forward, frameskip and save states are off,
   so both consoles stay on the same clock.
@@ -175,11 +190,7 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   hardware's own edge blend on the software rasteriser (pixel-exact with
   melonDS), and 4x MSAA on the Vulkan GPU raster, which also smooths the
   creases and cut-out edges the DS leaves stepped (the OpenGL ES raster has
-  none). `enhanced` (`--aa-enhanced`) on the GPU raster with the Vulkan
-  present cuts polygon edges at panel density instead: the raster places each
-  edge line from the polygons' sub-pixel geometry and the present blends
-  across it, a band one DS pixel wide, texture cut-outs included. It is
-  sharper than 4x but costs more CPU per frame.
+  none).
 - **Colour correction** (`video.colour`, `--colour`, the COLOUR menu row):
   `nds` gives the picture the original DS's colours (hunterk and Pokefan531's
   nds-color, as ROCKNIX's `lcd1x-nds-color` shader has it), `nds_lite` the
@@ -207,23 +218,21 @@ This fork adds a Game Boy Advance mode and hi-res 3D on GLES for the RG DS+:
   flips under KMSDRM, and SDL's renderer only where nothing else applies.
 - **Scaling off the CPU** (`video.gpu_present`, on by default where it works):
   the DS-resolution frames are scaled and laid out into the scanout buffer by
-  a Vulkan render pass, or by the Rockchip RGA (the RK3566's 2D accelerator,
-  through V4L2) where Vulkan does not work. Both draw the LCD grid and a
-  fading PiP inset. On the RGA, with bilinear off, whole-number scales are
-  exact nearest neighbour and fractional ones stay bilinear
-  (`video.integer_scale` makes any panel whole), and the menu greys out what
-  it cannot draw (seams, chunky cells). Where neither works, the scanline
+  a Vulkan render pass, which also draws the LCD grid and a fading PiP inset.
+  Where that does not work, the scanline
   scaler does the job on the CPU.
 - **Dual-window mode** for dual-panel handhelds: one fullscreen window per
   display, one DS screen each.
-- **On-screen overlays:** FPS counter, state slot number, screenshot flash,
+- **On-screen overlays:** FPS counter, state slot number, screenshot notice,
   achievement toasts.
 
 ## Building
 
 Requires CMake ≥ 3.16, Ninja, a C++17 compiler, and SDL2 for the playable
 frontend. The vendored third-party code is miniz's DEFLATE decompressor,
-rcheevos, ENet and libslirp.
+rcheevos, ENet, libslirp, teakra (MIT), melonDS's DSP programs, FAAD2 (GPL-2.0-or-later;
+code from FAAD2 is copyright (c) Nero AG, www.nero.com) and stb_image (public domain / MIT; decodes the
+DSi cameras' still).
 
     cmake --preset host && cmake --build --preset host && ctest --preset host
 

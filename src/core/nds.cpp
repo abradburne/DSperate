@@ -43,10 +43,13 @@ NDS::NDS()
   reset();
 }
 
-NDS::~NDS() = default;
+// gpu3d is declared after gpu and so destroyed first: the 2D side's worker and
+// a late capture in flight read its renderer, and are stopped before that.
+NDS::~NDS() { gpu.stop_jobs(); }
 
 void NDS::reset() {
   cheats.forget_writes();   // the journal's originals belong to the pre-reset machine
+  restore_firmware_boot_copy();   // a game's WFC settings may have written over it this session
   normalise_touch_calibration();
   normalise_boot_mode();
   sched.reset();
@@ -115,6 +118,23 @@ void NDS::normalise_boot_mode() {
   }
 }
 
+// The hacked dump's header copy (see fw_boot_copy in nds.h): the image's
+// first 0x180 bytes again at 0x380 from its end, bytes 0x0C-0x13 aside (the
+// hack's own). The check is melonDS's (EmuSettingsDialog), written anew.
+static bool fw_header_copy_at_tail(const std::vector<u8>& fw) {
+  constexpr u32 kLen = 0x180, kFromEnd = 0x380;
+  if (fw.size() < 0x20000) return false;
+  const u8* tail = fw.data() + fw.size() - kFromEnd;
+  for (u32 i = 0; i < kLen; ++i)
+    if ((i < 0x0C || i >= 0x14) && tail[i] != fw[i]) return false;
+  return true;
+}
+
+void NDS::restore_firmware_boot_copy() {
+  if (fw_boot_copy.empty() || firmware.size() < 0x380) return;
+  std::memcpy(firmware.data() + firmware.size() - 0x380, fw_boot_copy.data(), fw_boot_copy.size());
+}
+
 bool NDS::load_bios(const std::string& p9, const std::string& p7, const std::string& pfw,
                     const bios::UserSettings& user, std::string* err) {
   auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
@@ -148,9 +168,15 @@ bool NDS::load_bios(const std::string& p9, const std::string& p7, const std::str
   for (u8 b : firmware) firmware_id = (firmware_id ^ b) * 1099511628211ull;
   fw_page_dirty.assign((firmware.size() + FW_PAGE - 1) / FW_PAGE, 0);
   fw_dirty_pages = 0;
+  fw_foreign_pages.clear();
+  fw_sync_stamp[0] = fw_sync_stamp[1] = 0;
+  fw_sync_dirty = fw_override_user = false;
+  fw_boot_copy.clear();
+  if (!firmware_synthetic && fw_header_copy_at_tail(firmware))
+    fw_boot_copy.assign(firmware.end() - 0x380, firmware.end() - 0x200);
   normalise_touch_calibration();
   normalise_boot_mode();
-  firmware_ap_slot = bios::stamp_access_point(firmware);
+  firmware_ap_slot = bios::stamp_access_point(firmware, firmware_has_boot_copy() ? 2 : 3);
   return true;
 }
 
@@ -221,7 +247,14 @@ bool NDS::write_user_settings(UserField field, const bios::UserSettings& in) {
     case UserField::Colour:        u[0x02] = static_cast<u8>(in.favourite_colour & 15); break;
     case UserField::BirthdayMonth: u[0x03] = (in.birthday_month >= 1 && in.birthday_month <= 12) ? in.birthday_month : 1; break;
     case UserField::BirthdayDay:   u[0x04] = (in.birthday_day >= 1 && in.birthday_day <= 31) ? in.birthday_day : 1; break;
-    case UserField::Language:      wr16(u + 0x64, static_cast<u16>((rd16(u + 0x64) & ~7) | (in.language & 7))); break;   // backlight bits share this halfword
+    case UserField::Language:
+      wr16(u + 0x64, static_cast<u16>((rd16(u + 0x64) & ~7) | (in.language & 7)));   // backlight bits share this halfword
+      // A DSi image's extended block holds the language its own titles read, where its mask allows it.
+      if (u[0x74] == 0x01 && (rd16(u + 0x76) >> (in.language & 7) & 1)) {
+        u[0x75] = static_cast<u8>(in.language & 7);
+        wr16(u + 0xFE, bios::crc16(u + 0x74, 0x8A, 0xFFFF));
+      }
+      break;
     }
     wr16(u + 0x70, counter);
     wr16(u + 0x72, bios::crc16(u, 0x70, 0xFFFF));
@@ -233,62 +266,118 @@ bool NDS::write_user_settings(UserField field, const bios::UserSettings& in) {
 
 void NDS::firmware_written(u32 offset) {
   if (firmware_synthetic) return;   // nothing on disk to persist against
+  ++fw_writes;
   const u32 page = offset / FW_PAGE;
   if (page >= fw_page_dirty.size() || fw_page_dirty[page]) return;
   fw_page_dirty[page] = 1;
   fw_dirty_pages++;
 }
 
-// Sidecar format: "DSFWOVR1", firmware size, dump identity, page size, page
-// count, then that many (u32 page index, page bytes) records.
+// Sidecar format 1: "DSFWOVR1", firmware size, dump identity, page size, page
+// count, then that many (u32 page index, page bytes) records, all of the image
+// it was made from. Format 2: "DSFWOVR2", firmware size, dump identity, page
+// size, record count, the two owner-sync fingerprints, a reserved word, then
+// (u32 image size, u32 page, page bytes) records: image size 0 is a shared
+// page, its `page` counted back from the end of the image (1 = the last).
 namespace {
-constexpr char kFwOvrMagic[8] = {'D', 'S', 'F', 'W', 'O', 'V', 'R', '1'};
+constexpr char kFwOvrMagic1[8] = {'D', 'S', 'F', 'W', 'O', 'V', 'R', '1'};
+constexpr char kFwOvrMagic2[8] = {'D', 'S', 'F', 'W', 'O', 'V', 'R', '2'};
+constexpr u32 kSharedPages = NDS::FW_SHARED_TAIL / NDS::FW_PAGE;
+
+// A DS user block (no extended block at 0x74) over a DSi image's keeps the
+// image's extended block, its language following the DS field where the
+// block's language mask allows it.
+void merge_user_block(u8* cur, const u8* in) {
+  if (in[0x74] == 0x01 || cur[0x74] != 0x01) { std::memcpy(cur, in, kUserBlockSize); return; }
+  std::memcpy(cur, in, 0x74);
+  const u8 lang = in[0x64] & 7;
+  if (rd16(cur + 0x76) >> lang & 1) cur[0x75] = lang;
+  wr16(cur + 0xFE, bios::crc16(cur + 0x74, 0x8A, 0xFFFF));
+}
 } // namespace
+
+// Retail images keep the user settings in their last 0x200 bytes; the shared
+// tail is laid out from there. An image that does not is never shared with.
+static bool fw_tail_shared(const NDS& n) {
+  return n.firmware.size() >= NDS::FW_SHARED_TAIL && n.user_settings_offset() == n.firmware.size() - 2 * kUserBlockSize;
+}
 
 bool NDS::load_firmware_override(const std::string& path, std::string& err) {
   if (firmware_synthetic) { err = "generated firmware has no settings to override"; return false; }
   std::ifstream f(path, std::ios::binary);
   if (!f) { err = "cannot open"; return false; }
-  char magic[8]; u32 head[4];
-  if (!f.read(magic, 8) || std::memcmp(magic, kFwOvrMagic, 8) != 0) { err = "not a firmware override"; return false; }
-  if (!f.read(reinterpret_cast<char*>(head), sizeof head)) { err = "truncated header"; return false; }
-  if (head[0] != firmware.size()) { err = "made from a firmware of a different size"; return false; }
-  // Not fatal: settings pages are the same shape in every retail firmware.
-  if (head[1] != static_cast<u32>(firmware_id)) err = "made from a different firmware dump";
+  char magic[8];
+  if (!f.read(magic, 8)) { err = "not a firmware override"; return false; }
+  const bool v1 = std::memcmp(magic, kFwOvrMagic1, 8) == 0, v2 = std::memcmp(magic, kFwOvrMagic2, 8) == 0;
+  if (!v1 && !v2) { err = "not a firmware override"; return false; }
+  u32 head[7] = {};
+  if (!f.read(reinterpret_cast<char*>(head), (v1 ? 4 : 7) * sizeof(u32))) { err = "truncated header"; return false; }
   if (head[2] != FW_PAGE) { err = "unknown page size"; return false; }
+  // Not fatal: settings pages are the same shape in every retail firmware.
+  if (head[0] == firmware.size() && head[1] != static_cast<u32>(firmware_id)) err = "made from a different firmware dump";
+  const bool shared = fw_tail_shared(*this);
+  const u32 pages = static_cast<u32>(fw_page_dirty.size());
+  const u32 user_page = user_settings_offset() / FW_PAGE;
+  std::vector<u8> data(FW_PAGE);
   for (u32 i = 0; i < head[3]; ++i) {
-    u32 page;
-    if (!f.read(reinterpret_cast<char*>(&page), 4)) { err = "truncated"; return false; }
-    if (page >= fw_page_dirty.size()) { err = "page out of range"; return false; }
-    if (!f.read(reinterpret_cast<char*>(firmware.data() + page * FW_PAGE), FW_PAGE)) { err = "truncated"; return false; }
-    firmware_written(page * FW_PAGE);
+    u32 image = head[0], page = 0;
+    if (v2 && !f.read(reinterpret_cast<char*>(&image), 4)) { err = "truncated"; return false; }
+    if (!f.read(reinterpret_cast<char*>(&page), 4) || !f.read(reinterpret_cast<char*>(data.data()), FW_PAGE)) { err = "truncated"; return false; }
+    // Format 1 names its own image's pages: its tail is shared all the same.
+    if (v1 && image >= FW_SHARED_TAIL && page < image / FW_PAGE && page >= (image - FW_SHARED_TAIL) / FW_PAGE) { page = image / FW_PAGE - page; image = 0; }
+    if (image == 0 && (page == 0 || page > kSharedPages)) { err = "page out of range"; return false; }
+    u32 at;
+    if (image == 0 && shared) at = pages - page;
+    else if (image == firmware.size()) at = page;
+    else { fw_foreign_pages.push_back({image, page, data}); continue; }   // another image's: kept for the save
+    if (at >= pages) { err = "page out of range"; return false; }
+    u8* dst = firmware.data() + at * FW_PAGE;
+    if (shared && user_page && (at == user_page || at == user_page + 1)) { merge_user_block(dst, data.data()); fw_override_user = true; }
+    else std::memcpy(dst, data.data(), FW_PAGE);
+    firmware_written(at * FW_PAGE);
   }
+  if (v2) { fw_sync_stamp[0] = head[4]; fw_sync_stamp[1] = head[5]; }
   // An override may carry a real calibration from the firmware's wizard; normalise again over it.
+  // Saved while a game's WFC settings had overwritten the hacked dump's boot copy: the copy wins.
+  restore_firmware_boot_copy();
   normalise_touch_calibration();
   normalise_boot_mode();
-  firmware_ap_slot = bios::stamp_access_point(firmware);   // again, over the override's pages
+  firmware_ap_slot = bios::stamp_access_point(firmware, firmware_has_boot_copy() ? 2 : 3);   // again, over the override's pages
   return true;
 }
 
 bool NDS::save_firmware_override(const std::string& path, std::string& err) {
-  if (!fw_dirty_pages) return true;
+  if (!firmware_override_dirty()) return true;
   if (firmware_synthetic) { err = "generated firmware is not persisted"; return false; }
+  const bool shared = fw_tail_shared(*this);
+  const u32 pages = static_cast<u32>(fw_page_dirty.size());
+  struct Rec { u32 image, page; const u8* data; };
+  std::vector<Rec> recs;
+  for (u32 page = 0; page < pages; ++page) {
+    if (!fw_page_dirty[page]) continue;
+    const u8* d = firmware.data() + page * FW_PAGE;
+    if (shared && pages - page <= kSharedPages) recs.push_back({0, pages - page, d});
+    else recs.push_back({static_cast<u32>(firmware.size()), page, d});
+  }
+  for (const FwForeignPage& p : fw_foreign_pages) recs.push_back({p.image_size, p.page, p.data.data()});
   const std::string tmp = path + ".tmp";
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) { err = "cannot write"; return false; }
-    const u32 head[4] = {static_cast<u32>(firmware.size()), static_cast<u32>(firmware_id), FW_PAGE, fw_dirty_pages};
-    f.write(kFwOvrMagic, 8);
+    const u32 head[7] = {static_cast<u32>(firmware.size()), static_cast<u32>(firmware_id), FW_PAGE, static_cast<u32>(recs.size()),
+                         fw_sync_stamp[0], fw_sync_stamp[1], 0};
+    f.write(kFwOvrMagic2, 8);
     f.write(reinterpret_cast<const char*>(head), sizeof head);
-    for (u32 page = 0; page < fw_page_dirty.size(); ++page) {
-      if (!fw_page_dirty[page]) continue;
-      f.write(reinterpret_cast<const char*>(&page), 4);
-      f.write(reinterpret_cast<const char*>(firmware.data() + page * FW_PAGE), FW_PAGE);
+    for (const Rec& r : recs) {
+      f.write(reinterpret_cast<const char*>(&r.image), 4);
+      f.write(reinterpret_cast<const char*>(&r.page), 4);
+      f.write(reinterpret_cast<const char*>(r.data), FW_PAGE);
     }
     if (!f) { err = "write failed"; return false; }
   }
   // Rename over the old one so an interrupted write can't leave a truncated override.
   if (std::rename(tmp.c_str(), path.c_str()) != 0) { err = "cannot replace"; std::remove(tmp.c_str()); return false; }
+  fw_sync_dirty = false;
   return true;
 }
 
@@ -323,6 +412,7 @@ bool NDS::load_rom(const std::string& path) {
     cart::ZipOpen how;
     how.fallback_dir = rom_cache_dir;
     how.max_bytes = rom_cache_max_bytes;
+    how.in_memory = rom_unzip_in_memory;
     how.progress = rom_progress; how.progress_user = rom_progress_user;
     how.cancel = rom_cancel;
     src = cart::open_zip(path, how, err);
@@ -401,8 +491,8 @@ void NDS::setup_direct_boot() {
     for (u32 i = 0; i < 0x800; i += 4) w32(h.arm9_ram_address + i, rd32(secure + i));
     arm9_start = 0x800;
   }
-  for (u32 i = arm9_start; i < h.arm9_size; i += 4) w32(h.arm9_ram_address + i, rom32(h.arm9_rom_offset + i));
-  for (u32 i = 0; i < h.arm7_size; i += 4) bus.dma_write32(Cpu::ARM7, h.arm7_ram_address + i, rom32(h.arm7_rom_offset + i));
+  for (u32 i = arm9_start; i < cart->boot_size(h.arm9_size); i += 4) w32(h.arm9_ram_address + i, rom32(h.arm9_rom_offset + i));
+  for (u32 i = 0; i < cart->boot_size(h.arm7_size); i += 4) bus.dma_write32(Cpu::ARM7, h.arm7_ram_address + i, rom32(h.arm7_rom_offset + i));
 
   // Firmware user settings, as the firmware copies them. The 0x20 pointer
   // holds in the 128 KB DSi image too (normalise_touch_calibration's bound).
@@ -412,11 +502,19 @@ void NDS::setup_direct_boot() {
     w32(0x027FF868, static_cast<u32>(user_off) << 3);
     w16(0x027FF874, static_cast<u16>(firmware[0x06] | (firmware[0x07] << 8)));
     w16(0x027FF876, static_cast<u16>(firmware[0x04] | (firmware[0x05] << 8)));
-    // Two copies of the user settings; the one with the higher update counter wins.
+    // Two copies of the user settings: the one whose CRC holds, and of two
+    // good ones the newer by the 7-bit update counter, which wraps (0 follows
+    // 0x7F). As the firmware and melonDS choose.
     const u32 u0 = static_cast<u32>(user_off) << 3, u1 = u0 + 0x100;
-    auto counter = [&](u32 off) { return (off + 0x72 <= firmware.size()) ? (firmware[off + 0x70] | (firmware[off + 0x71] << 8)) & 0x7F : -1; };
-    const int c0 = counter(u0), c1 = counter(u1);
-    const u32 sel = (c1 > c0 && ((c1 - c0) & 0x7F) == 1) ? u1 : u0;
+    auto good = [&](u32 off) {
+      return off + 0x74 <= firmware.size() &&
+             bios::crc16(&firmware[off], 0x70, 0xFFFF) == static_cast<u16>(firmware[off + 0x72] | (firmware[off + 0x73] << 8));
+    };
+    auto counter = [&](u32 off) { return static_cast<u32>(firmware[off + 0x70] | (firmware[off + 0x71] << 8)) & 0x7F; };
+    const bool g0 = good(u0), g1 = good(u1);
+    u32 sel = u0;
+    if (g1 && (!g0 || ((counter(u1) - counter(u0)) & 0x7F) == 1)) sel = u1;
+    if (sel + 0x70 > firmware.size()) sel = 0;   // a pointer past the image: nothing sensible to copy, but stay inside it
     for (u32 i = 0; i < 0x70; i += 4) w32(0x027FFC80 + i, rd32(firmware.data() + sel + i));
   }
 
@@ -440,12 +538,15 @@ void NDS::setup_direct_boot() {
   arm7->jump(h.arm7_entry, true);
   arm9->hot.cycle_budget = 0; arm7->hot.cycle_budget = 0;
 
-  io.exmemcnt = 0xE880; bus.update_gba_slot_timings();
+  io.exmemcnt = 0xE880; io.exmemcnt7 = 0; bus.update_gba_slot_timings();
   io.wifiwaitcnt = 0x0030; bus.update_wifi_timings();   // Wi-Fi is unpowered until POWCNT2 says otherwise
   io.cpu_io[0].postflg = 1; io.cpu_io[1].postflg = 1;
   io.powcnt1 = 0x820F; gpu.set_powcnt(0x820F);
   io.powcnt2 = 0x0001; spu.set_powcnt2(0x0001);      // sound on, SOUNDBIAS centred, as the firmware leaves them
   spu.write(0x04000504, 16, 0x200);
+  // The power chip as the firmware hands it over: sound amplifier and both backlights on. Games change it by
+  // read-modify-write, so from the reset's zero they would keep both screens dark (OSperate follows them).
+  io.spi_pm.regs[0] = 0x0D;
   io.cart.romctrl |= 1u << 29;
   cart->setup_direct_boot();
   io.arm7_bios_prot = 0x1204;
@@ -532,11 +633,11 @@ template <class S, class T> void sync_vec(S& s, std::vector<T>& v) { s.vec(v); }
 template <class S> void sync_strings(S& s, std::vector<std::string>& v) {
   u32 n = static_cast<u32>(v.size());
   s.put(n);
-  if constexpr (S::reading) { if (!s.more() && n) { s.fail("short read"); return; } v.resize(n); }
+  if constexpr (S::reading) { if (n > s.remaining() / 4) { s.fail("short read"); v.clear(); return; } v.resize(n); }   // each string is at least its length word
   for (std::string& str : v) {
     u32 len = static_cast<u32>(str.size());
     s.put(len);
-    if constexpr (S::reading) str.resize(len);
+    if constexpr (S::reading) { if (len > s.remaining()) { s.fail("short read"); return; } str.resize(len); }
     if (len) s.blob(str.data(), len);
   }
 }
@@ -563,6 +664,12 @@ template <class S> void sync_sd(S& s, io::SdCard::StateSnapshot& c) {
     sync_strings(s, c.files);
     sync_strings(s, c.known_key); sync_strings(s, c.known_host);
     sync_vec(s, c.known_dir); sync_vec(s, c.known_size); sync_vec(s, c.known_mtime); sync_vec(s, c.known_mtime_ns);
+    if constexpr (S::reading) {   // the records are walked in step: one length for each group
+      const size_t n = c.known_key.size(), e = c.ext_start.size();
+      if (c.known_host.size() != n || c.known_dir.size() != n || c.known_size.size() != n || c.known_mtime.size() != n || c.known_mtime_ns.size() != n ||
+          c.ext_len.size() != e || c.ext_file_off.size() != e || c.ext_file.size() != e || c.data.size() != c.sectors.size() * 512)
+        s.fail("SD card record");
+    }
   }
   s.end();
 }
@@ -617,7 +724,13 @@ bool NDS::save_state(state::Writer& w, std::string& err) {
 #else
   w.put(u32{0});
 #endif
-  put_thumbnail(w, gpu.framebuffer(0));   // a thumbnail of the top screen
+  {
+    // A frame split for the present's 3D merge: the top screen with its 3D layer.
+    const u32* fb = gpu.framebuffer(0);
+    std::vector<u32> merged;
+    if (gpu::Gpu::Split3DScreen sf; gpu.split3d_screen(0, &sf) && sf.live) { merged.resize(SCREEN_W * SCREEN_H); gpu.merge_split3d(0, merged.data()); fb = merged.data(); }
+    put_thumbnail(w, fb);   // a thumbnail of the top screen
+  }
   w.put(u32{dsi ? 1u : 0u});   // appended (FORMAT_VERSION 3); a version-2 state reads 0, a DS
   w.end();
   if (dsi) {
@@ -651,11 +764,34 @@ bool NDS::save_state(state::Writer& w, std::string& err) {
     slot2->sync_state(w);
     w.end();
   }
+  // The DSi DSP's core, in a chunk of its own after the machine's.
+  if (dsi) { w.begin("DSPC"); io.dsp.sync_core(w); w.end(); }
   cheats.save_journal(w);   // there only when an analog code has written
   return true;
 }
 
+// A load that fails once the machine is being overwritten puts back the
+// machine as it was: taken as a state of its own just before, loaded again
+// on the failure. The run goes on from where it stood, save memory included.
 bool NDS::load_state(state::Reader& r, std::string& err) {
+  bool began = false;
+  state::Writer undo;
+  // Whether each save file is behind its memory is the session's, not the state's.
+  const bool dirty = cart && cart->sram_dirty(), from = cart && cart->sram_from_state();
+  slot2::GameCart* const g = gba_cart();
+  const bool g_dirty = g && g->save_dirty(), g_from = g && g->save_from_state();
+  if (load_state_into(r, err, &undo, began)) return true;
+  if (!began) return false;
+  if (undo.data().empty()) { err += " (the machine is left half loaded: reset it)"; return false; }
+  state::Reader back(undo.data().data(), undo.data().size());
+  std::string why; bool again = false;
+  if (!load_state_into(back, why, nullptr, again)) { err += " (and the machine could not be put back: " + why + "; reset it)"; return false; }
+  if (cart) cart->set_sram_flags(dirty, from);
+  if (g && g == gba_cart()) g->set_save_flags(g_dirty, g_from);
+  return false;
+}
+
+bool NDS::load_state_into(state::Reader& r, std::string& err, state::Writer* undo, bool& began) {
   char magic[4]; r.blob_raw(magic, 4);
   u32 version = 0; r.blob_raw(&version, 4);
   if (std::memcmp(magic, "DSST", 4) != 0) { err = "not a DSperate save state"; return false; }
@@ -742,7 +878,12 @@ bool NDS::load_state(state::Reader& r, std::string& err) {
     }
   }
 
-  // From here the machine is being overwritten: a failure leaves it broken.
+  // From here the machine is being overwritten: a failure is undone by the caller.
+  if (undo) {
+    std::string e;
+    if (!save_state(*undo, e)) undo->data().clear();
+  }
+  began = true;
   if (dsi) io.sd.attach_sd(with_card ? &dsi_sd : nullptr);
   gpu.prepare_load();
   gpu3d.sync_raster();
@@ -773,7 +914,8 @@ bool NDS::load_state(state::Reader& r, std::string& err) {
     else {
       const char* was = kind == static_cast<u8>(slot2::Kind::Game) ? (slot2 && slot2->kind() == slot2::Kind::Game ? "another GBA game" : "a GBA game")
                       : kind == static_cast<u8>(slot2::Kind::RumblePak) ? "the Rumble Pak"
-                      : kind == static_cast<u8>(slot2::Kind::GuitarGrip) ? "the Guitar Grip" : "a device";
+                      : kind == static_cast<u8>(slot2::Kind::GuitarGrip) ? "the Guitar Grip"
+                      : kind == static_cast<u8>(slot2::Kind::MotionPak) ? (slot2 && slot2->kind() == slot2::Kind::MotionPak ? "the other motion accessory" : "a motion accessory") : "a device";
       std::fprintf(stderr, "state: made with %s in slot 2, and %s; slot 2 starts afresh\n", was, slot2 ? "something else is in it now" : "it is empty now");
       if (slot2) slot2->reset();
     }
@@ -782,6 +924,8 @@ bool NDS::load_state(state::Reader& r, std::string& err) {
     slot2->reset();
   }
   cheats.forget_writes();   // memory now matches the state, not the old journal
+  if (r.peek("DSPC")) { r.begin("DSPC"); io.dsp.sync_core(r); r.end(); }
+  else if (dsi) io.dsp.core_absent_in_state();
   if (r.peek("CHJR")) cheats.load_journal(r);   // frontends' own chunks may follow
   if (!r.ok()) { err = r.error(); return false; }
   if (dsi) {

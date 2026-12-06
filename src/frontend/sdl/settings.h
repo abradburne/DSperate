@@ -38,6 +38,7 @@ enum class Dep : u8 {
   PipTouchHold,       // Pip, and the inset is not fully opaque (it is a fade timer)
   Dominant,           // the layout is dominant_v or dominant_h
   DominantThreshold,  // Dominant, and dominant_ratio is auto
+  SmallScreen,        // pip or dominant (there is a smaller screen), on a tier with panel effects
   Net,                // the build has the Wi-Fi transports (DSPERATE_NET)
   NetInternet,        // net.mode is internet: the DNS choice means nothing otherwise
   // No network session is up (not just none requested): frameskip, fast
@@ -48,6 +49,9 @@ enum class Dep : u8 {
   Slot2Link,          // the game reads GBA games (slot2/compat.h), and paths.gba_games is set
   RumblePak,          // the Rumble Pak is in slot 2 this session
   SolarSensor,        // a Boktai cartridge is in slot 2
+  DsiFirmware,        // DSi BIOS or firmware dumps are configured: the row is about the DSi
+  HostBacklight,      // DSperate runs the panels' backlights (emu.host_backlight)
+  Gpu3dScale,         // GPU 3D is on, on the Vulkan raster, and the windows can merge its image (the Vulkan present, no chunky cells)
 };
 
 struct Setting {
@@ -131,6 +135,10 @@ int settings_count(const Setting* table);
 constexpr int kMaxUiLanguages = 32;
 struct UiLanguage { std::string code, name; };
 void set_ui_languages(const std::vector<UiLanguage>& languages);
+// The pictures emu.dsi_camera_image can name: the files in paths.dsi_photos.
+// The first choice, always there, is the test pattern (an empty value).
+constexpr int kMaxCameraImages = 64;
+void set_camera_images(const std::vector<std::string>& names);
 
 std::string display_value(const Setting& s, const std::string& value);
 // Value one step in `dir`: clamped at the ends for numbers, wraps for choices.

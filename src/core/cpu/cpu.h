@@ -98,6 +98,9 @@ struct CpuContext {
   void* jit = nullptr;
   // The machine a CPU without an NDS belongs to (core/gba: the GBA's ARM7TDMI); null on a DS.
   void* host = nullptr;
+  // Undefined-instruction and abort exceptions raised so far (headless --sweep-log):
+  // diagnostics only, not machine state, so not in save states.
+  u32 faults = 0;
 
   void reset(Cpu which, NDS* nds);
   template <class S> void sync_state(S& s);   // page table/timing pointers rebuilt by Bus::relink
