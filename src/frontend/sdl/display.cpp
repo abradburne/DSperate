@@ -399,13 +399,14 @@ void Display::close() {
   surf_ = nullptr;   // owned by SDL, freed with the window
   if (glp_) { glp_->close(); glp_.reset(); }
   for (auto*& t : tex_) { if (t) SDL_DestroyTexture(t); t = nullptr; }
-  if (pic_tex_) { SDL_DestroyTexture(pic_tex_); pic_tex_ = nullptr; pic_w_ = pic_h_ = 0; }
   if (ren_ && ren_threaded_) {
     PresentThread& pt = PresentThread::get();
     SDL_Window* w = win_;
     pt.wait(pt.post([w] { SDL_GL_MakeCurrent(w, nullptr); }));
     ren_threaded_ = false;
   }
+  // The pause menu's picture: once the renderer's context is free of the present thread.
+  if (pic_tex_) { SDL_DestroyTexture(pic_tex_); pic_tex_ = nullptr; pic_w_ = pic_h_ = 0; }
   if (ren_) { SDL_DestroyRenderer(ren_); ren_ = nullptr; }
   if (win_) { SDL_DestroyWindow(win_); win_ = nullptr; }
 }
@@ -613,6 +614,16 @@ bool Display::draw_picture(const u8* rgba, int w, int h) {
   sync();
   if (gpu_ || disp_ || (!glp_ && !ren_)) return false;
   if (glp_) { glp_->draw_picture(rgba, w, h); return true; }
+  if (ren_threaded_) {   // every renderer call on the present thread, as draw()'s
+    PresentThread& pt = PresentThread::get();
+    bool ok = false;
+    pt.wait(pt.post([this, rgba, w, h, &ok] { ok = draw_picture_renderer(rgba, w, h); }));
+    return ok;
+  }
+  return draw_picture_renderer(rgba, w, h);
+}
+
+bool Display::draw_picture_renderer(const u8* rgba, int w, int h) {
   if (!pic_tex_ || pic_w_ != w || pic_h_ != h) {
     if (pic_tex_) SDL_DestroyTexture(pic_tex_);
     pic_tex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);

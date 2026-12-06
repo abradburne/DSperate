@@ -300,6 +300,7 @@ private:
   SDL_Renderer* ren_ = nullptr;
   bool ren_threaded_ = false;           // every renderer call runs on the present thread
   bool ren_fallback_ = false;           // the renderer stands in for a scanout sink that would not open
+  bool draw_picture_renderer(const u8* rgba, int w, int h);   // draw_picture on the renderer tier, on its context's thread
   void draw_renderer(const u32* const fb[SCREENS]);
   SDL_Texture*  tex_[SCREENS] = {nullptr, nullptr};
   SDL_Texture*  pic_tex_ = nullptr;   // draw_picture's on the renderer tier
