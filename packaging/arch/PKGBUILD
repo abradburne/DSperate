@@ -1,8 +1,8 @@
 # dsperate for Arch Linux ARM on RK3568 handhelds (built for the Anbernic RG DS+ under
 # nibOS, formerly pocketOS). Build with makepkg on an aarch64 machine.
 #
-# Source: this fork's `pocketos` branch at _commit (upstream beebono/DSperate 7c1fb67
-# plus the fork's commits). pkgver: upstream base, commits on top (so pacman orders
+# Source: this fork's `pocketos` branch at _commit (upstream beebono/DSperate to 2353f8a,
+# plus the fork's commits). pkgver: 7c1fb67 as the base, commits on top (so pacman orders
 # them), head. To build a local checkout instead: _src=/path/to/DSperate makepkg.
 #
 # It also ships DSperate's description for DSlot (/usr/share/dslot/emulators/dsperate.toml:
@@ -17,7 +17,7 @@
 # (pgo/aarch64-gcc<version>/, trained on the handheld by bench/core/pgo-train.sh),
 # the build uses it; otherwise it builds without. See docs/rk3568-port.md.
 pkgname=dsperate
-pkgver=0.r7c1fb67.362.cc09a65
+pkgver=0.r7c1fb67.602.222ea8b
 pkgrel=1
 pkgdesc="Nintendo DS and GBA emulator (DraStic's techniques, clean-room), built for RK3568 handhelds"
 arch=(aarch64)
@@ -28,7 +28,7 @@ makedepends=(git cmake ninja vulkan-headers rust)   # rust: cargo for nibkit's m
 optdepends=('vulkan-driver: video.gpu3d (on the Mali-G52 ~5x slower than the GLES path)')
 # DSperate's own flags only: makepkg's would change the build that was measured.
 options=(!buildflags !debug)
-_commit=cc09a6540de11c2bce305c1ea9161ae296559795
+_commit=222ea8b98bde40174ff87d7c263f1abd401134a0
 source=("DSperate::git+${_src:+file://}${_src:-https://github.com/abradburne/DSperate.git}#commit=$_commit")
 sha256sums=(SKIP)
 
