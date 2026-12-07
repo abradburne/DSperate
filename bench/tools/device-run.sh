@@ -4,7 +4,7 @@
 #
 # The device is shared (other agents, scripts, the person playing), so it runs
 # under the shared device lock: a directory on the device (DEVICE_LOCK, default
-# /tmp/nibos-device.lock, nibOS's tools/device-lock.sh) with an `owner` file,
+# ~/.cache/nibos/device.lock, nibOS's tools/device-lock.sh) with an `owner` file,
 # taken here and dropped on exit. A caller that took it already (from another
 # machine, `device-lock.sh take`) says so with LOCK_HELD=1. While the lock is
 # someone else's, or a game is running (someone is playing), or the battery is
@@ -13,7 +13,8 @@
 #
 #   [WAIT=1] [LOCK_HELD=1] [WHO="me: what"] [LAUNCHER=dslot] device-run.sh COMMAND [ARGS...]   (sudo for systemctl)
 launcher=${LAUNCHER:-dslot}
-lock=${DEVICE_LOCK:-/tmp/nibos-device.lock}
+lock=${DEVICE_LOCK:-$HOME/.cache/nibos/device.lock}
+mkdir -p "${lock%/*}"
 who=${WHO:-"device-run.sh: $*"}
 games='dsperate|inkdot|nibcase'
 
